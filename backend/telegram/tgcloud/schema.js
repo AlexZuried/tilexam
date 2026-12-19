@@ -1,7 +1,7 @@
 /* Telegram Serverless built-in SQLite schema.
  *
  * Questions remain in Turso.  This database is the canonical store for
- * Telegram profiles and progress.  Deploy code with `npx tgcloud push`, then
+ * Telegram profiles and progress.  Deploy code with `npx tgcloud push tgcloud`, then
  * review/apply these additive tables with `npx tgcloud migrate`; pushing code
  * never migrates the database.
  *

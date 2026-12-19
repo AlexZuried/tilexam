@@ -72,9 +72,13 @@ and performs zero endpoint calls.
 - Setup: fill `backend/telegram/tgcloud/lib/turso-config.js` locally
   (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `ADMIN_ID`, and a random
   `ACCOUNT_ID_SECRET`), keep it out of git with `git update-index --skip-worktree`,
-  then intentionally run `npm run tg:push` + `npm run tg:migrate`. Bot commands:
-  `/start`, `/practice`, `/id`, `/stats` (counts, admin only). Full walkthrough:
-  `docs/telegram.md`; future member-number/RBAC design: `ideas.md`.
+  then intentionally run `npm run tg:push` (targeted, code-only). Review/apply
+  the schema separately with `npm run tg:migrate`. Alternatively,
+  `.github/workflows/telegram-deploy.yml` deploys automatically on `main` using
+  the `CLI_ACCESS_TOKEN`, Turso, admin, and account-key Actions secrets; merging
+  that workflow activates live deployment. Bot commands: `/start`, `/practice`,
+  `/id`, `/stats` (counts, admin only). Full walkthrough: `docs/telegram.md`;
+  future member-number/RBAC design: `ideas.md`.
 
 ## The question pipeline
 

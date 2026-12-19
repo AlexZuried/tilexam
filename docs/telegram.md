@@ -78,7 +78,7 @@ backend/telegram/
    │  ├─ answers.js           # shared normalization and server grading
    │  ├─ users.js             # verified identity + SQLite profile repository
    │  ├─ turso.js             # zero-dependency Turso HTTP pipeline client
-   │  └─ turso-config.js      # empty committed local configuration
+   │  └─ turso-config.js      # empty committed template; CI renders a temp copy
    └─ schema.js               # built-in SQLite tables
 ```
 
@@ -115,6 +115,44 @@ change, and restore the local-only setting afterward.  Do not commit real
 credentials.  This repository does not assume an unverified runtime secret-store
 or Node crypto API; the dedicated server module is the current configuration
 boundary.
+
+### GitHub Actions deployment (automatic on `main`)
+
+`.github/workflows/telegram-deploy.yml` deploys on **every push to `main`** and
+on manual dispatch of `main`. It has no `pull_request` trigger, and the job
+refuses any other ref. Pushing this feature branch does not deploy Telegram;
+merging the workflow into `main` activates automatic deployment, including the
+merge that introduces it. There is deliberately no manual approval gate after
+selection of this automatic trigger, so `main` must remain reviewed/protected.
+
+Configure these Actions secret **names** (never paste their values into chat or
+source):
+
+- `CLI_ACCESS_TOKEN`: the BotFather Serverless CLI token, mapped by the workflow
+  to `TGCLOUD_TOKEN`, which is the CLI's documented CI variable;
+- `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`: the question-bank connection;
+- `ADMIN_ID`: the canonical positive numeric Telegram user ID;
+- `ACCOUNT_ID_SECRET`: the random server-only HMAC key, at least 32 UTF-8 bytes.
+
+The job runs the backend regressions, installs exactly `@tgcloud/cli@0.3.0`
+outside the checkout, and rehearses against a loopback mock with fake
+credentials. It then validates the secret names/formats, copies
+`backend/telegram/` to a private runner-temp directory (mode 0700, removed by an
+always-run cleanup step), and renders the four runtime values only into that
+temporary `turso-config.js`. The CLI token
+remains an environment variable and is never rendered into runtime source.
+Telegram modules cannot read `process.env`, so the runtime values necessarily
+exist in the deployed server-only module; they are not written to the Git
+checkout, build artifacts, or browser code. CLI debug logging is disabled, the
+API origin is fixed, and the workflow never runs a content-bearing `diff`.
+
+Deployment is `tgcloud fetch`, a path-only `tgcloud status`, then
+**`tgcloud push tgcloud`**. The target preserves remote-only modules, static
+hosting, and schedules; the fetched revision provides concurrency protection.
+The workflow never uses `--force` and never runs `tgcloud migrate` or the manual
+SQL runbook. Schema changes remain a separate reviewed operation. Secret
+rotation or an intentional redeploy without a new commit can use manual
+dispatch of `main`.
 
 `ADMIN_ID` gates question counts and the read-only admin overview.  It is not a
 browser-local admin login and does not delegate officer/sergeant/vice-commander
@@ -168,9 +206,17 @@ Code deployment and schema migration are separate commands:
 
 ```bash
 # Intentional deployment only; neither command is run by the test suite.
-npx tgcloud push       # deploy code; does not apply database migrations
-npx tgcloud migrate    # review/apply schema.js to built-in SQLite
+npx tgcloud push tgcloud  # targeted code push; never applies DB migrations
+npx tgcloud migrate       # separate review/apply of schema.js to SQLite
 ```
+
+The targeted push retains remote-only modules, static hosting, and schedules.
+A full `npx tgcloud push` makes the cloud mirror the local module set and can
+delete remote-only modules; noninteractive deletion confirmation is not a safety
+approval. Do not use `--force` for routine deployment because it disables the
+revision concurrency check. The root `npm run tg:push` script uses the targeted
+form. Changes to `static` or `schedules` configuration blocks are intentionally
+not applied by this targeted workflow; manage those separately and explicitly.
 
 The new tables are additive on a fresh installation. Existing Turso `users`
 rows are **not** implicitly imported or rewritten. Plan a separate reviewed
@@ -268,16 +314,22 @@ There is deliberately no static-question fallback on this gated page.
 
 ```bash
 npm run test:telegram
+npm run test:telegram-deploy  # requires the local @tgcloud/cli dev dependency
 node scripts/ci/check-bank.mjs
 node scripts/turso/upload.mjs --dry-run
 npx -y esbuild frontend/src/*.ts --outdir=/tmp/tilexam-dist
 ```
 
+The deployment rehearsal uses the real CLI against a loopback mock and fake
+credentials in a temporary copy. It checks secret redaction, targeted-push
+preservation of remote-only modules/static/schedules, revision-conflict failure,
+and that no migration endpoint is called. It does not verify production behavior.
+
 The Telegram tests cover HMAC vectors, numeric ID distribution, increasing level
 thresholds, correct-answer-only XP, fail-closed answer grading, profile
 creation/refresh, private field allow-listing, attempt idempotency and snapshot
 restoration, admin pagination, and database-fault handling using an in-memory
-SDK double. They do not contact Telegram, Turso, or production data. A real
+SDK double. Neither suite contacts Telegram, Turso, or production data. A real
 Telegram client and a reviewed staging migration are still required before
 release; local mocks are not a substitute for that end-to-end check, including
 real SDK conflict/transaction behavior.

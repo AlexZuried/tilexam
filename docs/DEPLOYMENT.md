@@ -67,14 +67,14 @@ original corpus inputs; the runtime reads the generated shards instead.
 
 ## 3. Status checks to require (branch protection)
 
-Once set, protect `main` and require these checks (both exist in `ci.yml`):
+Once set, protect `main` and require these checks (all exist in `ci.yml`):
 
 - `corpus-render` — renders the whole bank through the math renderer, fails on
   KaTeX parse errors and renderer fallbacks
 - `bank-integrity` — validates the bank manifest against the shard files so a
   stale manifest cannot deploy
-- `telegram-tests` (recommended when wiring CI) — run `npm run test:telegram`;
-  these are local fixture/SDK-double tests and require no production credentials
+- `telegram-tests` — runs identity/grading/persistence fixtures and the real-CLI
+  loopback deployment rehearsal; no production credentials are used
 
 ## 4. Turso (questions) + Serverless SQLite (Telegram progress)
 
@@ -93,6 +93,19 @@ stores Telegram profiles/attempts/XP/levels in Serverless SQLite. Keep all
 Turso tokens and the account-ID secret server-side only; the Mini App receives
 no database credentials.  Apply the additive Serverless schema only through an
 explicit reviewed `npx tgcloud migrate` operation.
+
+### Telegram Actions automation
+
+`.github/workflows/telegram-deploy.yml` automatically deploys the backend on
+every push to `main` (and on manual dispatch of `main`), using the Actions
+secrets `CLI_ACCESS_TOKEN`, `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `ADMIN_ID`,
+and `ACCOUNT_ID_SECRET`. It maps the first to the CLI-required `TGCLOUD_TOKEN`,
+renders runtime configuration only in runner temp, and runs targeted
+`tgcloud push tgcloud` without `--force`. Remote-only modules/static/schedules
+are retained and no migration command runs. There is no PR trigger or manual
+approval gate after selection of automatic deployment; merging the workflow into
+`main` activates it. See `docs/telegram.md` §3 for the security and rollout
+boundaries and the offline rehearsal.
 
 ## 5. Fonts + KaTeX (already self-hosted)
 

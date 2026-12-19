@@ -345,7 +345,7 @@ async function main() {
   console.log('');
   console.log('Next steps:');
   console.log('  1. Telegram Mini App: fill backend/telegram/tgcloud/lib/turso-config.js locally');
-  console.log('     (Turso URL + WRITE token + ADMIN_ID + ACCOUNT_ID_SECRET), then: npx tgcloud push');
+  console.log('     (Turso URL + WRITE token + ADMIN_ID + ACCOUNT_ID_SECRET), then: npx tgcloud push tgcloud');
   console.log('  2. The web frontend needs nothing - it serves the static shards and no');
   console.log('     token ever ships to the browser.');
 }

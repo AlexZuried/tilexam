@@ -71,7 +71,7 @@ Fill `backend/telegram/tgcloud/lib/turso-config.js` locally with:
 
 The file is committed empty.  Follow the repository's local `skip-worktree`
 convention and never commit real values.  See `docs/telegram.md` §3 for the exact
-commands and the separate `npx tgcloud push` / `npx tgcloud migrate` steps.
+commands and the separate `npx tgcloud push tgcloud` / `npx tgcloud migrate` steps.
 
 The backend's `lib/turso.js` uses the SDK `fetch` and Turso's `/v2/pipeline`
 protocol.  It is not a browser client and has no npm dependency.
@@ -83,8 +83,8 @@ a staging/production maintenance window:
 
 ```bash
 cd backend/telegram
-npx tgcloud push       # code only
-npx tgcloud migrate    # built-in SQLite schema; separate, intentional operation
+npx tgcloud push tgcloud  # targeted code only; retains remote-only modules
+npx tgcloud migrate       # built-in SQLite schema; separate, intentional operation
 ```
 
 The new profile/attempt tables are additive on a fresh installation. Turso

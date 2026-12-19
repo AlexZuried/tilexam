@@ -70,7 +70,7 @@ export default async function (message) {
       return;
     }
     if (!configured()) {
-      await api.sendMessage({ chat_id: chatId, text: 'Database not configured yet - fill tgcloud/lib/turso-config.js locally and run npx tgcloud push.' });
+      await api.sendMessage({ chat_id: chatId, text: 'Database not configured yet - fill tgcloud/lib/turso-config.js locally and run npx tgcloud push tgcloud.' });
       return;
     }
     const res = await query('SELECT exam, COUNT(*) FROM questions GROUP BY exam');
