@@ -30,13 +30,15 @@
       <button class="icon-btn tg-refresh" id="tg-refresh" type="button" aria-label="Refresh profile and questions" title="Refresh">↻</button>
     </div>
 
+    <section id="tg-diagnostics" class="tg-diagnostics hidden" aria-label="Telegram connection diagnostics" aria-live="polite"></section>
+
     <nav class="tg-view-tabs" aria-label="Mini App views">
       <button class="tg-view-tab is-active" type="button" data-view="practice"><span>▦</span> Practice</button>
       <button class="tg-view-tab" type="button" data-view="profile"><span>◎</span> My progress</button>
     </nav>
 
     <section id="tg-practice-view" class="tg-view" aria-label="Question practice">
-      <div class="tg-section-heading"><div><h2>Practice questions</h2><p>Eight questions at a time, served through the Telegram backend.</p></div><span class="tg-live-pill"><i></i> Saved to your profile</span></div>
+      <div class="tg-section-heading"><div><h2>Practice questions</h2><p>Eight questions at a time, served through the Telegram backend.</p></div><span class="tg-live-pill" id="tg-connection-pill"><i></i><span>Connecting…</span></span></div>
       <div class="tg-exam-tabs" id="tg-tabs" role="tablist" aria-label="Choose an exam">
         <button class="tg-exam-tab is-active" data-exam="JEE Main" type="button" role="tab">JEE Main</button>
         <button class="tg-exam-tab" data-exam="JEE Advanced" type="button" role="tab">JEE Advanced</button>
@@ -66,6 +68,7 @@
 <script src="dist/utils.js" defer></script>
 <script src="dist/math.js" defer></script>
 <script src="dist/ui.js" defer></script>
+<script src="dist/tg-diagnostics.js" defer></script>
 <script src="dist/tg-app.js" defer></script>
 </body>
 </html>

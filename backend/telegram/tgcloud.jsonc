@@ -1,20 +1,26 @@
 // Telegram Serverless project config - https://core.telegram.org/bots/serverless
-// Lives in backend/telegram/ next to the tgcloud/ code folder: run the CLI
-// from THIS directory (the npm scripts at the repo root do the cd for you:
-// npm run tg:push / tg:migrate / tg:status).
-// Deploy:   npx tgcloud push tgcloud
-//           (targeted code push; retains remote-only modules/static/schedules)
-//           A full `npx tgcloud push` can prune remote modules; never use --force
-//           for a routine deploy. Either form is code-only, never a DB migration.
-// Migrate:  npx tgcloud migrate   (separate reviewed schema operation)
-// Secrets:  fill tgcloud/lib/turso-config.js locally (Turso credentials +
-//           ADMIN_ID + ACCOUNT_ID_SECRET), never commit real values. The main
-//           Actions workflow instead renders secrets into an isolated temp copy.
+// Run the CLI from backend/telegram/ (the root npm scripts do this for you).
+// Deploy:   npm run tg:push
+//           builds dist/, then runs `tgcloud push tgcloud dist`. This targeted
+//           push updates code + the same-origin Mini App without pruning
+//           remote-only modules or changing schedules. It never migrates SQLite.
+// Code only: npm run tg:push:code (leaves the deployed static site untouched)
+// Migrate:   npm run tg:migrate (separate reviewed schema operation)
+// Secrets:  fill tgcloud/lib/turso-config.js locally, never commit real values.
+//           CI renders secrets into an isolated temp copy and derives MINI_APP_URL
+//           from the public app ID in CLI_ACCESS_TOKEN; no token is rendered.
 // Profiles/attempts/XP/levels use schema.js SQLite; Turso is questions only.
 // Auth:     BotFather -> your bot -> Serverless -> CLI Access -> access token
 //           (token form: app<id>:<secret>; CI maps CLI_ACCESS_TOKEN to
 //           TGCLOUD_TOKEN; local login uses `npx tgcloud login`).
 {
+  // Telegram serves this build and POST /api/<name> on the SAME origin:
+  // https://app<app_id>.tgcloud.ai/ . `push` prints the exact URL. Build first;
+  // the CLI uploads this folder as-is and never runs the frontend build itself.
+  "static": {
+    "source": "dist"
+  }
+
   // Recurring jobs run tasks/ modules on a cron. None enabled yet; example:
   // "schedules": {
   //   "daily-nudge": { "task": "daily-reminder", "cron": "0 6 * * *", "input": { "text": "Daily set is live - open the app!" } }

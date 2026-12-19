@@ -12,6 +12,8 @@
  * Required environment names:
  *   TGCLOUD_TOKEN (mapped from the GitHub secret CLI_ACCESS_TOKEN)
  *   TURSO_DATABASE_URL, TURSO_AUTH_TOKEN, ADMIN_ID, ACCOUNT_ID_SECRET
+ * MINI_APP_URL is derived from only the public app ID in TGCLOUD_TOKEN; the
+ * token secret is never rendered into runtime source or static output.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -31,11 +33,20 @@ const RUNTIME_NAMES = [
   'TURSO_DATABASE_URL',
   'TURSO_AUTH_TOKEN',
   'ADMIN_ID',
-  'ACCOUNT_ID_SECRET'
+  'ACCOUNT_ID_SECRET',
+  'MINI_APP_URL'
 ];
 
 function displayName(name) {
   return name === 'TGCLOUD_TOKEN' ? 'CLI_ACCESS_TOKEN (mapped to TGCLOUD_TOKEN)' : name;
+}
+
+export function deriveMiniAppUrl(token) {
+  const match = /^app(\d+):[A-Za-z0-9_-]+$/.exec(String(token || ''));
+  if (!match) throw new Error('CLI_ACCESS_TOKEN has an invalid format; expected app<id>:<secret>');
+  // Only the public numeric app ID is used. The token secret is never rendered
+  // into runtime source, static files, logs, or the browser.
+  return `https://app${match[1]}.tgcloud.ai/`;
 }
 
 function isWithin(parent, child) {
@@ -142,7 +153,10 @@ export function prepareTelegramDeploy(argv = process.argv.slice(2), env = proces
   }
 
   const source = fs.readFileSync(realConfigPath, 'utf8');
-  const rendered = renderRuntimeConfig(source, values);
+  const rendered = renderRuntimeConfig(source, {
+    ...values,
+    MINI_APP_URL: deriveMiniAppUrl(values.TGCLOUD_TOKEN)
+  });
   const temporaryPath = `${realConfigPath}.${process.pid}.tmp`;
   try {
     fs.writeFileSync(temporaryPath, rendered, { encoding: 'utf8', mode: 0o600 });

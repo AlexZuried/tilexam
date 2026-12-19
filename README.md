@@ -3,7 +3,8 @@
 A modern, fully responsive **educational platform for competitive exam
 preparation and MCQ practice**: pure HTML + CSS on the web, **TypeScript**
 frontend sources compiled with esbuild, a **Telegram serverless** bot backend
-and a **Turso** database. Cloudflare Pages hosts the static frontend.
+and a **Turso** database. Cloudflare Pages hosts the regular static website;
+Telegram hosts the Mini App and its `/api` endpoints on the same origin.
 
 Tilexam covers **SSC CGL, IBPS PO, RRB NTPC, UPSC CSE Prelims, CUET (UG), JEE
 Main, JEE Advanced and NEET** — tens of thousands of real previous-year
@@ -24,8 +25,9 @@ frontend/               static site — the Cloudflare Pages output dir
   css/                  design system + components
   vendor/               self-hosted fonts + KaTeX (zero third-party requests)
   data/                 exams.json, general-*.json, mock_tests.json + banks/ (generated shards)
-backend/telegram/       Telegram serverless bot backend (tgcloud)
-  tgcloud.jsonc         project config
+backend/telegram/       Telegram serverless bot + same-origin Mini App
+  tgcloud.jsonc         project config; static source is dist/
+  dist/                 generated, git-ignored Mini App bundle (npm run build:telegram)
   tgcloud/              endpoints/ handlers/ lib/ schema.js (see docs/telegram.md)
   migrations/           manual review-only SQL; never applied by local tests
 data/                   source question banks (NOT served; regeneration inputs)
@@ -40,8 +42,10 @@ package.json            build/check scripts + @tgcloud/cli, esbuild, typescript
 ```bash
 npm install
 npm run build     # esbuild frontend/src/*.ts -> frontend/dist/*.js
+npm run build:telegram  # minimal same-origin bundle -> backend/telegram/dist/
 npm run check     # tsc --noEmit over frontend/src
-npm run test:telegram  # offline identity/grading/profile/endpoint fixtures
+npm run test:telegram          # offline identity/grading/profile/endpoint/bot fixtures
+npm run test:telegram-frontend # offline bundle + HTTP 405 diagnostics/retry fixtures
 
 cd frontend
 python3 -m http.server 8080
@@ -51,10 +55,12 @@ python3 -m http.server 8080
 ## Telegram Mini App (practice + saved profile/progress)
 
 Open the bot's `/practice` command or menu button →
-`https://maxelit.pages.dev/tg.html`. The Telegram platform verifies the Mini
-App's `initData` **before any backend code runs**, so the feed is exclusively
-for Telegram users — opening the page in a plain browser shows a lock screen
-and performs zero endpoint calls.
+`https://app<app_id>.tgcloud.ai/` (use the exact URL printed by `tgcloud push`).
+The static page and `POST /api/<name>` endpoints share this origin; hosting the
+page on Cloudflare Pages instead causes HTTP 405 before backend code runs. The
+Telegram platform verifies the Mini App's `initData` **before any backend code
+runs**, so the feed is exclusively for Telegram users — opening the page in a
+plain browser shows a lock screen and performs zero endpoint calls.
 
 - **8 questions per page**, fixed server-side; exam tabs for JEE Main,
   JEE Advanced and NEET.
@@ -69,16 +75,23 @@ and performs zero endpoint calls.
 - **Question counts are admin-only**: the backend returns totals / per-exam
   counts only when the caller's Telegram id equals `ADMIN_ID`; everyone else
   gets plain Prev/Next pagination with no counts.
+- **Actionable admin diagnostics**: endpoint failures show the endpoint, HTTP
+  status, host, category, time, and remediation hint. Reports exclude initData,
+  answers, tokens, and Telegram user IDs. HTTP 405 specifically identifies a
+  hosting/API-routing error; rerunning migration does not fix it.
 - Setup: fill `backend/telegram/tgcloud/lib/turso-config.js` locally
-  (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `ADMIN_ID`, and a random
-  `ACCOUNT_ID_SECRET`), keep it out of git with `git update-index --skip-worktree`,
-  then intentionally run `npm run tg:push` (targeted, code-only). Review/apply
-  the schema separately with `npm run tg:migrate`. Alternatively,
-  `.github/workflows/telegram-deploy.yml` deploys automatically on `main` using
-  the `CLI_ACCESS_TOKEN`, Turso, admin, and account-key Actions secrets; merging
-  that workflow activates live deployment. Bot commands: `/start`, `/practice`,
-  `/id`, `/stats` (counts, admin only). Full walkthrough: `docs/telegram.md`;
-  future member-number/RBAC design: `ideas.md`.
+  (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `ADMIN_ID`, a random
+  `ACCOUNT_ID_SECRET`, and the public Telegram `MINI_APP_URL`), keep secrets out
+  of git with `git update-index --skip-worktree`, then intentionally run
+  `npm run tg:push` (build + targeted code/static deployment). Set the exact
+  printed URL in **BotFather** as well as `MINI_APP_URL`; this menu update is
+  required for the existing bot menu. Review/apply the schema separately with
+  `npm run tg:migrate`. Alternatively, `.github/workflows/telegram-deploy.yml`
+  deploys automatically on `main`, derives the public app URL from
+  `CLI_ACCESS_TOKEN`, and smoke-tests API routing without user credentials. Bot
+  commands: `/start`, `/practice`, `/id`, `/stats` (counts, admin only). Full
+  walkthrough and 405 runbook: `docs/telegram.md`; future member-number/RBAC
+  design: `ideas.md`.
 
 ## The question pipeline
 

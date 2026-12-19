@@ -9,17 +9,35 @@
    Telegram's own infrastructure with the platform's own credentials. */
 
 import { api } from 'sdk';
-import { isAdmin } from '../lib/turso-config.js';
+import { isAdmin, MINI_APP_URL } from '../lib/turso-config.js';
 import { configured, query } from '../lib/turso.js';
 
-/* Must match the Mini App URL set in BotFather (step 7 of docs/telegram.md). */
-const MINI_APP_URL = 'https://maxelit.pages.dev/tg.html';
+/* Must match the Mini App URL set in BotFather (docs/telegram.md). Endpoint
+   calls use the page's own origin, so a Pages/frontend + Telegram/API split is
+   intentionally rejected instead of producing HTTP 405 for every endpoint. */
+const CONFIGURED_MINI_APP_URL = /^https:\/\/app\d+\.tgcloud\.ai\/(?:tg\.html)?$/.test(MINI_APP_URL)
+  ? MINI_APP_URL : '';
 
 const APP_KEYBOARD = {
   inline_keyboard: [[
-    { text: 'Open practice + my progress', web_app: { url: MINI_APP_URL } }
+    { text: 'Open practice + my progress', web_app: { url: CONFIGURED_MINI_APP_URL } }
   ]]
 };
+
+async function sendAppMessage(message, text) {
+  const chatId = message.chat.id;
+  if (!CONFIGURED_MINI_APP_URL) {
+    const admin = isAdmin(message.from || {});
+    await api.sendMessage({
+      chat_id: chatId,
+      text: admin
+        ? 'Admin configuration error: MINI_APP_URL is missing or is not https://app<app_id>.tgcloud.ai/. Build and deploy the static Mini App with npm run tg:push, then set the same URL in BotFather. The current split host cannot serve POST /api endpoints.'
+        : 'The Mini App is temporarily unavailable because its hosting is not configured. Please contact the bot administrator.'
+    });
+    return;
+  }
+  await api.sendMessage({ chat_id: chatId, text, reply_markup: APP_KEYBOARD });
+}
 
 const HELP_TEXT = [
   'Tilexam bot - commands',
@@ -42,16 +60,13 @@ export default async function (message) {
   const lower = text.toLowerCase();
 
   if (lower.startsWith('/start') || lower.startsWith('/practice')) {
-    await api.sendMessage({
-      chat_id: chatId,
-      text: 'Welcome to Tilexam! Practice JEE Main, JEE Advanced and NEET questions - 8 per page. Your profile and progress are saved automatically for your next visit.',
-      reply_markup: APP_KEYBOARD
-    });
+    await sendAppMessage(message,
+      'Welcome to Tilexam! Practice JEE Main, JEE Advanced and NEET questions - 8 per page. Your profile and progress are saved automatically for your next visit.');
     return;
   }
 
   if (lower.startsWith('/help')) {
-    await api.sendMessage({ chat_id: chatId, text: HELP_TEXT, reply_markup: APP_KEYBOARD });
+    await sendAppMessage(message, HELP_TEXT);
     return;
   }
 
@@ -83,10 +98,6 @@ export default async function (message) {
   }
 
   if (text) {
-    await api.sendMessage({
-      chat_id: chatId,
-      text: 'Send /practice to open the question feed, or /help to see all commands.',
-      reply_markup: APP_KEYBOARD
-    });
+    await sendAppMessage(message, 'Send /practice to open the question feed, or /help to see all commands.');
   }
 }
