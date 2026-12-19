@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { renderRuntimeConfig } from './prepare-telegram-deploy.mjs';
+import { deriveMiniAppUrl, renderRuntimeConfig } from './prepare-telegram-deploy.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PREPARE = path.join(ROOT, 'scripts', 'ci', 'prepare-telegram-deploy.mjs');
@@ -41,6 +41,9 @@ const FAKE = Object.freeze({
   ADMIN_ID: '123456',
   ACCOUNT_ID_SECRET: 'offline_account_secret_with_32_bytes'
 });
+const EXPECTED_MINI_APP_URL = 'https://app123.tgcloud.ai/';
+assert.equal(deriveMiniAppUrl(FAKE.TGCLOUD_TOKEN), EXPECTED_MINI_APP_URL);
+assert.throws(() => deriveMiniAppUrl('invalid-token'), /invalid format/);
 
 function runProcess(command, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -116,22 +119,30 @@ async function startMock() {
     },
     requests: [],
     deployBodies: [],
+    staticPrepares: [],
+    staticUploads: [],
+    preparedStatic: null,
     mismatch: false
   };
 
   const server = http.createServer(async (req, res) => {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
+    const chunks = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const bytes = Buffer.concat(chunks);
+    const url = new URL(req.url, 'http://loopback.invalid');
+    const binary = (req.headers['content-type'] || '').includes('application/octet-stream');
     let body = null;
-    try {
-      body = raw ? JSON.parse(raw) : null;
-    } catch {
-      res.writeHead(400, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, description: 'invalid JSON' }));
-      return;
+    if (!binary) {
+      const raw = bytes.toString('utf8');
+      try {
+        body = raw ? JSON.parse(raw) : null;
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, description: 'invalid JSON' }));
+        return;
+      }
     }
 
-    const url = new URL(req.url, 'http://loopback.invalid');
     state.requests.push({ method: req.method, path: url.pathname });
     const reply = (status, payload) => {
       res.writeHead(status, { 'content-type': 'application/json' });
@@ -151,6 +162,25 @@ async function startMock() {
     }
     if (req.headers.authorization !== `Bearer ${FAKE.TGCLOUD_TOKEN}`) {
       fail(401, 'invalid offline token');
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/app123/manage/static/prepare') {
+      const hash = 'offline-static-bundle-v1';
+      const missing = [...new Set(Object.values(body?.manifest || {}).map(entry => entry.hash))];
+      state.staticPrepares.push(body);
+      state.preparedStatic = { hash, manifest: body?.manifest || {}, config: body?.config || {} };
+      ok({ hash, missing, expires_at: '2099-01-01T00:00:00Z' });
+      return;
+    }
+    const blobMatch = /^\/app123\/manage\/static\/blob\/([a-f0-9]{64})$/.exec(url.pathname);
+    if (req.method === 'PUT' && blobMatch) {
+      if (!state.preparedStatic || url.searchParams.get('bundle') !== state.preparedStatic.hash) {
+        fail(409, 'offline static bundle was not prepared');
+        return;
+      }
+      state.staticUploads.push({ hash: blobMatch[1], bytes: bytes.length, text: bytes.toString('utf8') });
+      ok({ hash: blobMatch[1], size: bytes.length });
       return;
     }
 
@@ -196,6 +226,18 @@ async function startMock() {
         else next[name] = '';
       }
       state.modules = next;
+      if (body?.static?.hash) {
+        if (!state.preparedStatic || body.static.hash !== state.preparedStatic.hash) {
+          fail(409, 'offline deploy referenced an unprepared static bundle');
+          return;
+        }
+        state.static = {
+          hash: body.static.hash,
+          url: EXPECTED_MINI_APP_URL,
+          manifest: state.preparedStatic.manifest,
+          config: state.preparedStatic.config
+        };
+      }
       state.revision++;
       ok({
         revision: state.revision,
@@ -223,7 +265,8 @@ const specialValues = {
   TURSO_DATABASE_URL: 'https://turso.offline.invalid',
   TURSO_AUTH_TOKEN: 'fake"\\\n\u2028\u2029$&',
   ADMIN_ID: '123456',
-  ACCOUNT_ID_SECRET: 'fake-account-"-\\-\n-\u2028-\u2029-$&-with-32-bytes'
+  ACCOUNT_ID_SECRET: 'fake-account-"-\\-\n-\u2028-\u2029-$&-with-32-bytes',
+  MINI_APP_URL: EXPECTED_MINI_APP_URL
 };
 const template = fs.readFileSync(path.join(ROOT, 'backend', 'telegram', 'tgcloud', 'lib', 'turso-config.js'), 'utf8');
 const specialSource = renderRuntimeConfig(template, specialValues);
@@ -243,6 +286,13 @@ try {
 
   const projectDir = path.join(temporaryRoot, 'project');
   fs.cpSync(path.join(ROOT, 'backend', 'telegram'), projectDir, { recursive: true });
+  // Use a tiny controlled static fixture, not a developer's ignored local build.
+  const staticDir = path.join(projectDir, 'dist');
+  fs.rmSync(staticDir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(staticDir, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(staticDir, 'index.html'), 'offline static v1\n');
+  fs.writeFileSync(path.join(staticDir, 'tg.html'), 'offline static v1\n');
+  fs.writeFileSync(path.join(staticDir, 'dist', 'tg-diagnostics.js'), '// offline diagnostics v1\n');
   const prepared = await runPrepare(['--project-dir', projectDir], FAKE);
   assertSuccess(prepared, 'prepare');
   const configPath = path.join(projectDir, 'tgcloud', 'lib', 'turso-config.js');
@@ -250,6 +300,8 @@ try {
   for (const name of ['TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN', 'ADMIN_ID', 'ACCOUNT_ID_SECRET']) {
     assert.ok(configuredSource.includes(FAKE[name]), `prepared config omitted ${name}`);
   }
+  assert.ok(configuredSource.includes(EXPECTED_MINI_APP_URL), 'prepared config omitted the derived same-origin Mini App URL');
+  assert.equal(configuredSource.includes('maxelit.pages.dev'), false, 'split hosting remained in runtime configuration');
   assert.equal(configuredSource.includes(FAKE.TGCLOUD_TOKEN), false, 'CLI token must not be rendered into runtime source');
   assert.equal(fs.statSync(configPath).mode & 0o777, 0o600);
 
@@ -303,20 +355,52 @@ try {
   for (const name of ['TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN', 'ADMIN_ID', 'ACCOUNT_ID_SECRET']) {
     assert.ok(sentConfig.includes(FAKE[name]), `deploy omitted runtime ${name}`);
   }
+  assert.ok(sentConfig.includes(EXPECTED_MINI_APP_URL), 'deploy omitted the same-origin Mini App URL');
   assert.equal(JSON.stringify(deploy).includes(FAKE.TGCLOUD_TOKEN), false, 'CLI token appeared in the deploy body');
   assert.equal(mock.state.requests.some(request => request.path.includes('/migrate')), false, 'push attempted a migration');
 
+  // The production workflow targets code + dist together. Exercise the real
+  // static prepare/blob endpoints and verify that remote-only modules survive.
+  fs.appendFileSync(messagePath, '\n// offline combined code + static rehearsal\n');
+  fs.writeFileSync(path.join(staticDir, 'index.html'), 'offline static v2\n');
+  fs.writeFileSync(path.join(staticDir, 'tg.html'), 'offline static v2\n');
+  fs.writeFileSync(path.join(staticDir, 'dist', 'tg-app.js'), '// offline app v2\n');
+  const refetchedForStatic = await runCli(['fetch']);
+  assertSuccess(refetchedForStatic, 'fetch before combined push');
+  const combined = await runCli(['push', 'tgcloud', 'dist']);
+  assertSuccess(combined, 'combined code + static push');
+  assert.equal(mock.state.deployBodies.length, 2);
+  const combinedDeploy = mock.state.deployBodies[1];
+  assert.equal(combinedDeploy.expected_revision, 42, 'combined push did not use the fetched revision');
+  assert.equal(combinedDeploy.static.hash, 'offline-static-bundle-v1');
+  assert.equal(Object.hasOwn(combinedDeploy, 'schedules'), false, 'combined targeted push changed schedules');
+  assert.ok(combinedDeploy.manifest.includes('handlers/remote_only'), 'combined push pruned a remote-only handler');
+  assert.ok(combinedDeploy.manifest.includes('tasks/remote_task'), 'combined push pruned a remote-only task');
+  assert.ok(combinedDeploy.changed_sources['handlers/message'].includes('combined code + static rehearsal'));
+  assert.equal(mock.state.staticPrepares.length, 1, 'static bundle was not prepared exactly once');
+  assert.ok(mock.state.staticUploads.length >= 3, 'static blobs were not uploaded');
+  assert.ok(mock.state.staticUploads.some(upload => upload.text.includes('offline static v2')));
+  assert.ok(mock.state.static.manifest['index.html']);
+  assert.ok(mock.state.static.manifest['tg.html']);
+  assert.ok(mock.state.static.manifest['dist/tg-app.js']);
+  assert.equal(mock.state.static.url, EXPECTED_MINI_APP_URL);
+  assert.equal(mock.state.modules['handlers/remote_only'], 'export default function remoteOnly() {}\n');
+  assert.equal(mock.state.modules['tasks/remote_task'], 'export default function remoteTask() {}\n');
+  assert.equal(JSON.stringify(combinedDeploy).includes(FAKE.TGCLOUD_TOKEN), false);
+  assert.equal(mock.state.requests.some(request => request.path.includes('/migrate')), false);
+
   // A revision conflict must fail closed rather than retrying unconditionally.
+  const beforeConflict = mock.state.deployBodies.length;
   const refetched = await runCli(['fetch']);
-  assertSuccess(refetched, 'second fetch');
+  assertSuccess(refetched, 'fetch before revision conflict');
   fs.appendFileSync(path.join(projectDir, 'tgcloud', 'lib', 'answers.js'), '\n// offline revision-conflict rehearsal\n');
   mock.state.mismatch = true;
   const conflict = await runCli(['push', 'tgcloud']);
   assert.notEqual(conflict.code, 0, 'revision conflict unexpectedly deployed');
-  assert.equal(mock.state.deployBodies.length, 2, 'revision conflict was retried');
+  assert.equal(mock.state.deployBodies.length, beforeConflict + 1, 'revision conflict was retried');
   assert.equal(mock.state.requests.some(request => request.path.includes('/migrate')), false);
 
-  console.log('Telegram deploy offline rehearsal passed: secrets redacted, remote-only modules/static/schedules preserved, revision conflicts fail closed, no migration called.');
+  console.log('Telegram deploy offline rehearsal passed: secrets redacted, code + static upload verified, remote-only modules/schedules preserved, revision conflicts fail closed, no migration called.');
 } finally {
   if (mock) {
     await new Promise(resolve => {

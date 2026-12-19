@@ -147,6 +147,7 @@
     progress: null as Progress | null,
     recent: [] as SavedAttempt[],
     profileError: '',
+    diagnostics: {} as { [endpoint: string]: any },
     adminLoaded: false,
     adminLoading: false
   };
@@ -159,24 +160,65 @@
   const { $, escapeHTML } = MX;
   const { icon, emptyState, questionHeadHTML, explanationHTML, toast } = MX.UI;
 
-  /* ---------- Telegram-gated endpoint calls ---------- */
+  /* ---------- Telegram-gated endpoint calls + safe diagnostics ---------- */
+  function endpointFailure(name: string, err: any, fallbackType: string): any {
+    const source = err && typeof err === 'object' ? err : {};
+    // Keep only the fields needed for classification. In particular, do not
+    // retain the raw SDK error, request parameters, initData, or answer body.
+    let diagnostic: any;
+    try {
+      diagnostic = MX.TgDiagnostics.describe(name, {
+        type: source.type || fallbackType,
+        code: source.code,
+        parameters: source.parameters,
+        status: source.status,
+        httpStatus: source.httpStatus,
+        statusCode: source.statusCode,
+        message: source.message
+      }, window.location.host);
+    } catch (e) {
+      // A missing/broken diagnostics script must never leave the SDK promise
+      // pending. This fallback contains no raw error or browser-provided text.
+      const endpoint = /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) ? name : 'unknown';
+      const time = new Date().toISOString();
+      diagnostic = {
+        endpoint,
+        status: null,
+        host: 'unknown',
+        category: 'CLIENT_ERROR',
+        code: 'ERROR',
+        message: 'The Mini App could not complete the request. Reload and try again.',
+        adminHint: 'Reload the Mini App and inspect the named Serverless endpoint. Raw SDK errors and initData are deliberately omitted.',
+        time,
+        report: 'Tilexam Mini App admin diagnostic\nTime: ' + time + '\nRequest: POST /api/' + endpoint +
+          '\nHTTP status: unavailable\nHost: unknown\nCategory: CLIENT_ERROR\nError code: ERROR'
+      };
+    }
+    const e: any = new Error(diagnostic.message);
+    e.endpoint = name;
+    e.type = diagnostic.code;
+    e.status = diagnostic.status;
+    e.category = diagnostic.category;
+    e.diagnostic = diagnostic;
+    try { reportDiagnostic(diagnostic); } catch (e) { /* UI rendering cannot block rejection */ }
+    return e;
+  }
+
   function callEndpoint(name: string, input: any): Promise<any> {
     return new Promise((resolve, reject) => {
+      let settled = false;
       if (!tg || !tg.Serverless || typeof tg.Serverless.call !== 'function') {
-        const e: any = new Error('The Telegram Serverless bridge is unavailable. Update Telegram or open this page via the bot menu.');
-        e.type = 'NO_BRIDGE';
-        reject(e);
+        reject(endpointFailure(name, { type: 'NO_BRIDGE' }, 'NO_BRIDGE'));
         return;
       }
       try {
         tg.Serverless.call(name, input || {}, (err: any, result: any) => {
+          if (settled) return;
+          settled = true;
           if (err) {
-            const e: any = new Error(err.message || 'Endpoint call failed');
-            e.type = (err.parameters && err.parameters.code) || err.code || err.type || 'ERROR';
-            e.errorType = err.type || '';
-            e.parameters = err.parameters || null;
-            reject(e);
+            reject(endpointFailure(name, err, 'ENDPOINT_ERROR'));
           } else {
+            try { clearDiagnostic(name); } catch (e) { /* UI rendering cannot block success */ }
             // Current Telegram clients unwrap `result`; accept the raw envelope
             // too so older clients do not break the profile contract.
             const value = result && result.ok === true && result.result &&
@@ -185,8 +227,78 @@
             resolve(value);
           }
         });
-      } catch (e) { reject(e); }
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          reject(endpointFailure(name, err, 'CLIENT_ERROR'));
+        }
+      }
     });
+  }
+
+  function updateConnectionPill() {
+    const pill = $('#tg-connection-pill');
+    if (!pill) return;
+    const failed = Object.keys(state.diagnostics).length > 0;
+    pill.classList.toggle('is-error', failed);
+    const label = pill.querySelector('span');
+    if (label) label.textContent = failed ? 'Connection issue' : state.profile ? 'Profile connected' : 'Connecting…';
+    pill.setAttribute('title', failed ? 'See the safe admin diagnostic below' : 'Telegram Serverless connection status');
+  }
+
+  function reportDiagnostic(diagnostic: any) {
+    state.diagnostics[diagnostic.endpoint] = diagnostic;
+    // This report is constructed exclusively from fixed text and safe metadata.
+    console.warn('Tilexam Mini App diagnostic:\n' + diagnostic.report);
+    renderDiagnostics();
+  }
+
+  function clearDiagnostic(endpoint: string) {
+    if (!state.diagnostics[endpoint]) return;
+    delete state.diagnostics[endpoint];
+    renderDiagnostics();
+  }
+
+  function renderDiagnostics() {
+    const root = $('#tg-diagnostics');
+    if (!root) return;
+    const diagnostics = Object.keys(state.diagnostics).map(key => state.diagnostics[key]);
+    root.classList.toggle('hidden', diagnostics.length === 0);
+    updateConnectionPill();
+    if (!diagnostics.length) {
+      root.innerHTML = '';
+      return;
+    }
+    root.innerHTML = '<div class="tg-diagnostics-heading">' + icon('info', 19) +
+      '<div><strong>Telegram connection problem</strong><p>Practice and profile saving may be unavailable. Share the safe technical report with the bot administrator.</p></div></div>' +
+      diagnostics.map(diagnostic => '<article class="tg-diagnostic-item"><p>' + escapeHTML(diagnostic.message) + '</p>' +
+        '<p class="tg-diagnostic-admin"><b>Admin:</b> ' + escapeHTML(diagnostic.adminHint) + '</p>' +
+        '<details><summary>Safe technical report · ' + escapeHTML(diagnostic.endpoint) + ' · HTTP ' +
+          (diagnostic.status === null ? 'unavailable' : Number(diagnostic.status)) + '</summary><pre>' + escapeHTML(diagnostic.report) + '</pre></details></article>').join('') +
+      '<div class="tg-answer-actions"><button class="btn btn--soft btn--sm" id="tg-diagnostics-retry" type="button">Retry connection</button>' +
+      '<button class="btn btn--ghost btn--sm" id="tg-diagnostics-copy" type="button">Copy safe admin report</button></div>';
+    const retry = $('#tg-diagnostics-retry');
+    if (retry) retry.addEventListener('click', retryConnection);
+    const copy = $('#tg-diagnostics-copy');
+    if (copy) copy.addEventListener('click', copyDiagnostics);
+  }
+
+  function retryConnection() {
+    loadProfile();
+    refreshMeta();
+    loadPage();
+  }
+
+  async function copyDiagnostics() {
+    const report = Object.keys(state.diagnostics).map(key => state.diagnostics[key].report).join('\n\n');
+    if (!report) return;
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(report);
+      toast('Safe admin report copied. It contains no initData, answers, tokens, or user IDs.', 'success');
+    } catch (e) {
+      toast('Copy is unavailable. Open the technical report and screenshot it instead.', 'info');
+    }
   }
 
   function randomId(): string {
@@ -481,7 +593,8 @@
         : Number(res.attempt.xpAwarded || 0) > 0 ? 'Attempt saved · +' + Number(res.attempt.xpAwarded) + ' XP'
         : 'Attempt saved.', 'success');
     } catch (err) {
-      console.warn('Tilexam: could not save attempt:', err);
+      // callEndpoint published the safe diagnostic; never log the raw error or
+      // answer payload here. The attempt ID remains available for a safe retry.
       toast(friendlyError(err), 'error');
     } finally {
       q.submitting = false;
@@ -533,12 +646,14 @@
   }
 
   function friendlyError(err: any): string {
-    const t = err && err.type;
-    if (t === 'UNAUTHORIZED') return 'Telegram rejected the call. Open this Mini App through the bot.';
-    if (t === 'IDENTITY_NOT_CONFIGURED') return 'Profiles are not configured on the bot backend yet. Ask the bot administrator to complete the Serverless setup.';
-    if (t === 'DB_NOT_CONFIGURED') return 'The question database is not configured on the bot backend yet.';
-    if (t === 'NO_BRIDGE') return err.message;
-    return (err && err.message) || 'Something went wrong. Please try again.';
+    if (err && err.diagnostic) return err.diagnostic.message;
+    // Errors from the endpoint boundary already carry a safe diagnostic. This
+    // fallback also prevents an unexpected raw error message from being painted
+    // into the page or copied into an admin report.
+    if (MX.TgDiagnostics && typeof MX.TgDiagnostics.describe === 'function') {
+      return MX.TgDiagnostics.describe(err && err.endpoint || 'unknown', err, window.location.host).message;
+    }
+    return 'The Mini App could not complete the request. Reload and try again.';
   }
 
   async function loadAttempts(qs: NormalizedQuestion[], sequence: number) {
@@ -554,8 +669,8 @@
       });
       if (changed) renderList();
     } catch (e) {
-      // Restoration is an enhancement; the feed and new submissions still work.
-      console.warn('Tilexam: saved attempts could not be restored:', e);
+      // Restoration is an enhancement; callEndpoint keeps the failure visible
+      // in the diagnostic panel without exposing question or identity data.
     }
   }
 
@@ -587,7 +702,6 @@
       await loadAttempts(pageQuestions, sequence);
     } catch (err) {
       if (sequence !== feedSequence) return;
-      console.warn('Tilexam tg-app:', err);
       pageQuestions = [];
       current.clear();
       list.innerHTML = emptyState('info', 'Could not load questions', escapeHTML(friendlyError(err)));
@@ -605,7 +719,7 @@
         const n = exams[btn.dataset.exam];
         btn.textContent = btn.dataset.exam + (n != null ? ' · ' + Number(n).toLocaleString() : '');
       });
-    } catch (e) { /* badges are cosmetic and admin-only */ }
+    } catch (e) { /* Badges are cosmetic; callEndpoint shows the safe error. */ }
   }
 
   /* ---------- Profile ---------- */
@@ -684,6 +798,7 @@
     state.progress = payload.progress;
     state.recent = payload.recentAttempts || state.recent;
     state.profileError = '';
+    updateConnectionPill();
     const displayName = payload.profile.displayName || 'Telegram learner';
     const name = $('#tg-user-name');
     if (name) name.textContent = displayName;
@@ -721,7 +836,7 @@
         (users || '<p class="muted">No profiles yet.</p>');
       root.classList.remove('hidden');
     } catch (e) {
-      root.innerHTML = '<p class="muted">Admin overview is unavailable right now.</p>';
+      root.innerHTML = '<p class="tg-profile-error">' + escapeHTML(friendlyError(e)) + '</p>';
       root.classList.remove('hidden');
     } finally { state.adminLoading = false; }
   }
@@ -803,6 +918,7 @@
     wireTabs();
     syncTabs();
     setView('practice');
+    updateConnectionPill();
     await loadProfile();
     refreshMeta();
     loadPage();

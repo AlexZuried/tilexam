@@ -1,8 +1,9 @@
 name: Telegram Serverless deploy
 
-# Deploy the reviewed backend whenever main changes. This workflow has no
-# pull_request trigger and refuses manual dispatches from other refs, so a PR
-# branch cannot consume production secrets or deploy itself.
+# Deploy the reviewed backend and same-origin static Mini App whenever main
+# changes. This workflow has no pull_request trigger and refuses manual
+# dispatches from other refs, so a PR branch cannot consume production secrets
+# or deploy itself.
 #
 # Required Actions secrets (values are never printed or committed):
 #   CLI_ACCESS_TOKEN     -> mapped to TGCLOUD_TOKEN for @tgcloud/cli
@@ -13,10 +14,13 @@ name: Telegram Serverless deploy
 #
 # The runtime has no process.env. Secrets are therefore rendered only into a
 # temporary copy of tgcloud/lib/turso-config.js, never into the Git checkout.
-# The CLI is pinned, debug logging is disabled, and the API origin is fixed.
-# `push tgcloud` is targeted: remote-only modules, static hosting, and schedules
-# are retained. No --force and no `tgcloud migrate` (or other migration command)
-# is used; schema changes always require a separate reviewed operation.
+# MINI_APP_URL is not a secret: preparation derives its public app ID from the
+# CLI token without rendering the token secret. The CLI and esbuild are pinned,
+# debug logging is disabled, and the API origin is fixed.
+# `push tgcloud dist` is targeted: code + static hosting change together while
+# remote-only modules and schedules are retained. No --force and no `tgcloud
+# migrate` (or other migration command) is used; schema changes always require
+# a separate reviewed operation.
 
 on:
   push:
@@ -60,27 +64,36 @@ jobs:
           npm run test:telegram
           find backend/telegram/tgcloud -name '*.js' -exec node --check {} \;
 
-      - name: Install the pinned Telegram CLI outside the checkout
+      - name: Install pinned deployment tools outside the checkout
         run: |
           CLI_INSTALL_DIR="$RUNNER_TEMP/tgcloud-cli"
+          BUILD_INSTALL_DIR="$RUNNER_TEMP/telegram-build"
           CLI_BIN="$CLI_INSTALL_DIR/node_modules/@tgcloud/cli/bin/tgcloud.js"
+          ESBUILD_MODULE="$BUILD_INSTALL_DIR/node_modules/esbuild/lib/main.js"
           DEPLOY_PROJECT_DIR="$RUNNER_TEMP/telegram-project"
-          export CLI_INSTALL_DIR CLI_BIN DEPLOY_PROJECT_DIR
+          export CLI_INSTALL_DIR BUILD_INSTALL_DIR CLI_BIN ESBUILD_MODULE DEPLOY_PROJECT_DIR
           npm install --prefix "$CLI_INSTALL_DIR" --no-save --ignore-scripts \
             --no-audit --no-fund --loglevel=error @tgcloud/cli@0.3.0
+          npm install --prefix "$BUILD_INSTALL_DIR" --no-save --ignore-scripts \
+            --no-audit --no-fund --loglevel=error esbuild@0.25.0
           installed="$(node -p "require(process.env.CLI_INSTALL_DIR + '/node_modules/@tgcloud/cli/package.json').version")"
-          if [ "$installed" != "0.3.0" ]; then
-            echo "Unexpected Telegram CLI version; refusing to deploy" >&2
+          build_installed="$(node -p "require(process.env.BUILD_INSTALL_DIR + '/node_modules/esbuild/package.json').version")"
+          if [ "$installed" != "0.3.0" ] || [ "$build_installed" != "0.25.0" ]; then
+            echo "Unexpected deployment tool version; refusing to deploy" >&2
             exit 1
           fi
           node "$CLI_BIN" --version
+          node -e "console.log('esbuild ' + require(process.env.ESBUILD_MODULE).version)"
           printf '%s\n' \
             "CLI_INSTALL_DIR=$CLI_INSTALL_DIR" \
             "CLI_BIN=$CLI_BIN" \
+            "ESBUILD_MODULE=$ESBUILD_MODULE" \
             "DEPLOY_PROJECT_DIR=$DEPLOY_PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Rehearse deployment against the offline mock
-        run: node scripts/ci/test-telegram-deploy.mjs --cli "$CLI_BIN"
+      - name: Rehearse deployment and frontend against offline mocks
+        run: |
+          node scripts/ci/test-telegram-deploy.mjs --cli "$CLI_BIN"
+          node scripts/ci/test-telegram-frontend.mjs --esbuild-module "$ESBUILD_MODULE"
 
       - name: Validate secrets and prepare an isolated runtime copy
         env:
@@ -101,6 +114,14 @@ jobs:
           node scripts/ci/prepare-telegram-deploy.mjs --project-dir "$DEPLOY_PROJECT_DIR"
           node --check "$DEPLOY_PROJECT_DIR/tgcloud/lib/turso-config.js"
 
+      - name: Build the same-origin Mini App in the isolated project
+        run: |
+          node scripts/ci/build-telegram-mini-app.mjs \
+            --out-dir "$DEPLOY_PROJECT_DIR/dist" \
+            --esbuild-module "$ESBUILD_MODULE"
+          test -f "$DEPLOY_PROJECT_DIR/dist/index.html"
+          test -f "$DEPLOY_PROJECT_DIR/dist/dist/tg-diagnostics.js"
+
       - name: Fetch the remote revision without changing working files
         env:
           TGCLOUD_TOKEN: ${{ secrets.CLI_ACCESS_TOKEN }}
@@ -117,13 +138,18 @@ jobs:
           cd "$DEPLOY_PROJECT_DIR"
           node "$CLI_BIN" status
 
-      - name: Push only tgcloud code with concurrency protection
+      - name: Push code and static hosting with concurrency protection
         env:
           TGCLOUD_TOKEN: ${{ secrets.CLI_ACCESS_TOKEN }}
         run: |
           umask 077
           cd "$DEPLOY_PROJECT_DIR"
-          node "$CLI_BIN" push tgcloud
+          node "$CLI_BIN" push tgcloud dist
+
+      - name: Verify static hosting and API routing without user credentials
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.CLI_ACCESS_TOKEN }}
+        run: node scripts/ci/smoke-telegram-mini-app.mjs
 
       - name: Remove temporary runtime configuration
         if: always()

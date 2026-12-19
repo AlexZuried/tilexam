@@ -1,18 +1,21 @@
 # Telegram Mini App + Serverless backend
 
-Tilexam keeps hosting and data responsibilities separate:
+Tilexam separates the regular website from the Telegram Mini App:
 
-- **Cloudflare Pages** serves the static frontend, including `tg.html` and the
-  compiled `frontend/dist/tg-app.js`.
+- **Cloudflare Pages** continues to serve the regular static website. It is not
+  the canonical Mini App host and has no Telegram `/api` routes.
+- **Telegram Serverless static hosting** serves the Mini App bundle from
+  `backend/telegram/dist/` at `https://app<app_id>.tgcloud.ai/`.
 - **Telegram Serverless** verifies Mini App calls and runs the endpoints in
-  `backend/telegram/tgcloud/endpoints/`.
-- **Turso** remains the question bank.  Questions are read through the Telegram
+  `backend/telegram/tgcloud/endpoints/` as `POST /api/<name>` **on that same
+  origin**. This same-host requirement is what prevents the former HTTP 405s.
+- **Turso** remains the question bank. Questions are read through the Telegram
   backend; the browser never receives Turso credentials.
 - **Telegram Serverless built-in SQLite** (`sdk/db`) is the canonical store for
   Telegram profiles, attempts, XP/levels, and streaks.
 
-The regular website and its browser-local demo authentication are separate from
-this verified Telegram identity flow.
+The regular website, its optional Turso path, and its browser-local demo
+authentication are separate from this verified Telegram identity flow.
 
 ## Architecture
 
@@ -20,8 +23,9 @@ this verified Telegram identity flow.
 Telegram user
   │ open bot menu / /practice
   ▼
-tg.html on Cloudflare Pages
-  │ Telegram.WebApp.Serverless.call (signed initData attached by Telegram)
+index.html on https://app<app_id>.tgcloud.ai/
+  │ Telegram.WebApp.Serverless.call
+  │ POST /api/<name> on the SAME origin (signed initData attached by Telegram)
   ▼
 Telegram Serverless endpoint
   ├─ ctx.initData.user (platform-verified identity)
@@ -43,14 +47,34 @@ Telegram rejects invalid init data before endpoint code runs; the explicit
    npx tgcloud login
    ```
 
-3. Set the bot's Mini App/menu-button URL to the confirmed Pages URL
-   `https://maxelit.pages.dev/tg.html`. The same value is committed as
-   `MINI_APP_URL` in `backend/telegram/tgcloud/handlers/message.js`; change both
-   only if the canonical domain changes.
+3. Read only the public `app<id>` portion of the `app<id>:<secret>` CLI token;
+   never share the token secret. The canonical Mini App URL is
+   `https://app<id>.tgcloud.ai/`. For a local deploy, set that URL as
+   `MINI_APP_URL` in `tgcloud/lib/turso-config.js` (section 3). CI derives it
+   automatically and never renders the token secret.
+4. Fill the local runtime configuration, then run this from the repository root:
 
-The repository pins `@tgcloud/cli` as a dev dependency.  Root npm scripts run
+   ```bash
+   npm install
+   npm run tg:push
+   ```
+
+   This builds `backend/telegram/dist/` and runs the targeted
+   `tgcloud push tgcloud dist`. The CLI prints the exact static URL. The bundle
+   contains only the Mini App HTML, compiled browser scripts, CSS, fonts, and
+   KaTeX—no question shards, backend modules, or runtime secrets.
+5. **Required BotFather update:** set the bot's Mini App/menu-button URL to the
+   exact printed Telegram URL (normally the origin root). The inline buttons in
+   `handlers/message.js` use the same `MINI_APP_URL`. Until this one-time menu
+   update is made, an old menu can still open the wrong Pages host; `/practice`
+   uses the new handler after deployment. The new diagnostic UI appears on the
+   Telegram host immediately, and on the legacy Pages alias only after that
+   regular site is rebuilt.
+
+The repository pins `@tgcloud/cli` as a dev dependency. Root npm scripts run
 the commands from the correct directory: `npm run tg:login`, `tg:status`,
-`tg:diff`, `tg:push`, `tg:migrate`, and `tg:run`.
+`tg:diff`, `tg:push` (build + code/static), `tg:push:code` (code only),
+`tg:migrate`, and `tg:run`. `npm run build:telegram` builds without deploying.
 
 Official reference: <https://core.telegram.org/bots/serverless>.  The SDK
 reference bundled with the CLI documents the typed `sdk/db` schema/query API,
@@ -61,7 +85,8 @@ pushing code and migrating SQLite.
 
 ```text
 backend/telegram/
-├─ tgcloud.jsonc
+├─ tgcloud.jsonc         # "static": { "source": "dist" }
+├─ dist/                 # generated, git-ignored same-origin Mini App bundle
 ├─ migrations/
 │  └─ 001_text_account_ids_to_integer.sql  # manual TEXT→INTEGER runbook
 └─ tgcloud/
@@ -96,7 +121,14 @@ export const TURSO_DATABASE_URL = 'https://…';
 export const TURSO_AUTH_TOKEN   = '…'; // server-side write token
 export const ADMIN_ID           = '…'; // numeric Telegram user ID
 export const ACCOUNT_ID_SECRET  = '…'; // at least 32 UTF-8 bytes
+export const MINI_APP_URL       = 'https://app<id>.tgcloud.ai/';
 ```
+
+`MINI_APP_URL` is public configuration, not a secret. It must use the Telegram
+static origin, not Cloudflare Pages: `Telegram.WebApp.Serverless.call` sends
+`POST /api/<name>` to the page's own host. The handler deliberately rejects a
+missing, Pages, or otherwise non-`app<id>.tgcloud.ai` URL and sends the admin an
+actionable configuration error instead of a broken button.
 
 Generate the universal account-ID key with a cryptographically secure random
 generator, for example `openssl rand -hex 32`.  It is used only on the backend
@@ -134,21 +166,39 @@ source):
 - `ADMIN_ID`: the canonical positive numeric Telegram user ID;
 - `ACCOUNT_ID_SECRET`: the random server-only HMAC key, at least 32 UTF-8 bytes.
 
-The job runs the backend regressions, installs exactly `@tgcloud/cli@0.3.0`
-outside the checkout, and rehearses against a loopback mock with fake
-credentials. It then validates the secret names/formats, copies
-`backend/telegram/` to a private runner-temp directory (mode 0700, removed by an
-always-run cleanup step), and renders the four runtime values only into that
-temporary `turso-config.js`. The CLI token
-remains an environment variable and is never rendered into runtime source.
-Telegram modules cannot read `process.env`, so the runtime values necessarily
-exist in the deployed server-only module; they are not written to the Git
-checkout, build artifacts, or browser code. CLI debug logging is disabled, the
-API origin is fixed, and the workflow never runs a content-bearing `diff`.
+The job runs the backend and bot-entry regressions, installs exactly
+`@tgcloud/cli@0.3.0` and `esbuild@0.25.0` outside the checkout, and rehearses the
+frontend and deployment against offline mocks. The frontend rehearsal reproduces
+the three Pages 405s, checks diagnostic redaction, and verifies a successful
+retry. The real-CLI rehearsal uses a loopback mock and fake credentials to check
+static prepare/blob uploads, secret redaction, remote-module/schedule
+preservation, and revision-conflict failure.
 
-Deployment is `tgcloud fetch`, a path-only `tgcloud status`, then
-**`tgcloud push tgcloud`**. The target preserves remote-only modules, static
-hosting, and schedules; the fetched revision provides concurrency protection.
+It then validates the secret names/formats, copies `backend/telegram/` to a
+private runner-temp directory (mode 0700, removed by an always-run cleanup step),
+and renders the four secret runtime values plus the derived public
+`MINI_APP_URL` only into that temporary `turso-config.js`. The CLI token remains
+an environment variable and is never rendered into runtime source. Telegram
+modules cannot read `process.env`, so the runtime values necessarily exist in
+the deployed server-only module; they are not written to the Git checkout,
+static bundle, or browser code. CLI debug logging is disabled, the API origin is
+fixed, and the workflow never runs a content-bearing `diff`.
+
+The workflow builds `dist/` inside the isolated project, then runs
+`tgcloud fetch`, a path-only `tgcloud status`, and
+**`tgcloud push tgcloud dist`**. This targeted push intentionally updates code
+and static hosting together while preserving remote-only modules and schedules;
+the fetched revision provides concurrency protection. `npm run tg:push:code` is
+the separate code-only option and leaves static hosting untouched.
+
+After deployment, `scripts/ci/smoke-telegram-mini-app.mjs` fetches the new static
+page and sends empty, unauthenticated POSTs to `getProfile`, `getMeta`,
+`getQuestions`, and `recordAttempt`. Telegram documents HTTP 401 at its initData
+gate, so 401 proves these requests no longer stop at a static host's 405. The
+smoke test sends no token, initData, user ID, or answer and does not print
+response bodies. Copy the exact URL from the push/smoke log into BotFather as
+described in section 1.
+
 The workflow never uses `--force` and never runs `tgcloud migrate` or the manual
 SQL runbook. Schema changes remain a separate reviewed operation. Secret
 rotation or an intentional redeploy without a new commit can use manual
@@ -206,17 +256,19 @@ Code deployment and schema migration are separate commands:
 
 ```bash
 # Intentional deployment only; neither command is run by the test suite.
-npx tgcloud push tgcloud  # targeted code push; never applies DB migrations
-npx tgcloud migrate       # separate review/apply of schema.js to SQLite
+npm run tg:push        # build dist + targeted `tgcloud push tgcloud dist`
+npm run tg:push:code   # optional targeted code-only push; static left untouched
+npm run tg:migrate     # separate review/apply of schema.js to SQLite
 ```
 
-The targeted push retains remote-only modules, static hosting, and schedules.
-A full `npx tgcloud push` makes the cloud mirror the local module set and can
-delete remote-only modules; noninteractive deletion confirmation is not a safety
-approval. Do not use `--force` for routine deployment because it disables the
-revision concurrency check. The root `npm run tg:push` script uses the targeted
-form. Changes to `static` or `schedules` configuration blocks are intentionally
-not applied by this targeted workflow; manage those separately and explicitly.
+The combined targeted push retains remote-only modules and schedules while
+updating the declared static bundle. A full `npx tgcloud push` makes the cloud
+mirror the local module set and can delete remote-only modules; noninteractive
+deletion confirmation is not a safety approval. Do not use `--force` for routine
+deployment because it disables the revision concurrency check. Schedules are not
+changed by these targeted commands; no schedules are enabled in this project.
+**Do not rerun migration to diagnose HTTP 405**: that status means the request
+reached the wrong host before endpoint or database code ran.
 
 The new tables are additive on a fresh installation. Existing Turso `users`
 rows are **not** implicitly imported or rewritten. Plan a separate reviewed
@@ -291,7 +343,8 @@ in `ideas.md`.
 
 ## 8. Mini App behavior
 
-`frontend/tg.html` and `frontend/src/tg-app.ts` provide:
+`frontend/tg.html`, `frontend/src/tg-app.ts`, and
+`frontend/src/tg-diagnostics.ts` provide:
 
 - a mobile practice feed with exam tabs, stable pagination, interactive choice /
   numeric answers, solution reveal, and explicit self-assessment;
@@ -300,6 +353,9 @@ in `ideas.md`.
   correct-answer XP, level, streaks, and recent attempts;
 - saved-attempt restoration through `getAttempts`, so closing and reopening the
   Mini App reloads server-side progress rather than relying on localStorage;
+- a persistent connection panel for profile, metadata, question, restoration,
+  attempt-recording, and admin-overview failures, with retry and copy-report
+  actions; the status pill never claims an unverified save;
 - a read-only admin overview only when the verified profile is the configured
   top admin.
 
@@ -310,35 +366,68 @@ renderer before the first question paint; this does not fetch question data.
 Outside Telegram, empty `initData` shows the lock screen and makes no endpoint calls.
 There is deliberately no static-question fallback on this gated page.
 
-## 9. Local verification (no deployment)
+## 9. Admin diagnostics and HTTP 405 runbook
+
+All SDK calls pass through one endpoint boundary. A failure produces a visible,
+copyable report containing the UTC time, `POST /api/<endpoint>`, HTTP status (or
+`unavailable`), page host, category, an allowlisted error code, and a fixed
+remediation hint. The browser console receives the same safe report. Raw SDK
+messages, request bodies, signed initData, CLI/Turso/account secrets, Telegram
+user IDs, and answer values are not copied into the panel, report, or console.
+Unknown error text is reduced to a generic code rather than echoed.
+
+For **HTTP 405**:
+
+1. Read the report's host. A `pages.dev` or other static/wrong host means the
+   request never reached Telegram Serverless; account secrets and SQLite
+   migrations are not the cause.
+2. Run `npm run tg:push` (not only `tg:push:code`) so the frontend and endpoints
+   deploy together. Confirm `MINI_APP_URL` and the BotFather menu both use the
+   exact `https://app<app_id>.tgcloud.ai/` URL printed by the CLI. The handler
+   refuses to create buttons for a split host.
+3. Reopen through both the updated menu and `/practice`, then use **Retry
+   connection**. A 401 on the correct host means Telegram rejected the signed
+   entry context; reopen from the bot. A 404 means the named endpoint/route is
+   missing. A 5xx means inspect the named backend, SQLite, or Turso logs.
+4. Share the safe report with the administrator. Do not attach initData,
+   screenshots of signed request data, access tokens, or database credentials.
+
+## 10. Local verification (no deployment)
 
 ```bash
 npm run test:telegram
-npm run test:telegram-deploy  # requires the local @tgcloud/cli dev dependency
+npm run test:telegram-frontend  # requires the local esbuild dev dependency
+npm run test:telegram-deploy    # requires the local @tgcloud/cli dev dependency
+npm run build:telegram          # generates ignored backend/telegram/dist/
 node scripts/ci/check-bank.mjs
 node scripts/turso/upload.mjs --dry-run
 npx -y esbuild frontend/src/*.ts --outdir=/tmp/tilexam-dist
 ```
 
 The deployment rehearsal uses the real CLI against a loopback mock and fake
-credentials in a temporary copy. It checks secret redaction, targeted-push
-preservation of remote-only modules/static/schedules, revision-conflict failure,
-and that no migration endpoint is called. It does not verify production behavior.
+credentials in a temporary copy. It checks secret redaction, code-only static
+preservation, combined code+static prepare/blob uploads, remote-only
+module/schedule preservation, revision-conflict failure, and that no migration
+endpoint is called. It does not verify production behavior; the post-deploy
+smoke test in section 3 covers the live same-origin route without user
+credentials.
 
 The Telegram tests cover HMAC vectors, numeric ID distribution, increasing level
 thresholds, correct-answer-only XP, fail-closed answer grading, profile
 creation/refresh, private field allow-listing, attempt idempotency and snapshot
-restoration, admin pagination, and database-fault handling using an in-memory
-SDK double. Neither suite contacts Telegram, Turso, or production data. A real
-Telegram client and a reviewed staging migration are still required before
-release; local mocks are not a substitute for that end-to-end check, including
-real SDK conflict/transaction behavior.
+restoration, admin pagination, database-fault handling, and bot-entry URLs using
+in-memory SDK doubles. The frontend test builds the minimal bundle, reproduces
+HTTP 405 for profile/metadata/questions, checks report/console redaction, and
+verifies a mocked successful retry. These suites contact no Telegram, Turso, or
+production data. A real Telegram client and a reviewed staging migration are
+still required before release; local mocks are not a substitute for that
+end-to-end check, including real SDK conflict/transaction behavior.
 
 ## Rollout boundaries
 
 | Phase | Status |
 | --- | --- |
-| Static Pages frontend + Telegram feed + Turso questions | Existing |
+| Regular Cloudflare Pages website + Telegram-hosted same-origin Mini App/feed + Turso questions | Same-origin hosting implemented in this working tree; production rollout requires `main` deployment and the BotFather menu update |
 | Automatic numeric Telegram profiles, mobile profile/progress, persistent attempts, correct-answer XP and levels | Implemented in this working tree; not deployed by the tests |
 | Active-time tracking and cosmetic ranks | Dropped for now at the user's direction |
 | Top-admin member-number requests/approval and audited role delegation | Design only — see `ideas.md` |

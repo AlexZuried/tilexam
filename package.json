@@ -1,23 +1,26 @@
 {
   "name": "tilexam",
   "private": true,
-  "description": "Tilexam web frontend (Cloudflare Pages, static; TypeScript sources compiled with esbuild) + Telegram serverless bot backend (backend/telegram, deployed with @tgcloud/cli).",
+  "description": "Tilexam regular website (Cloudflare Pages) + same-origin Telegram Mini App and Serverless backend (TypeScript/esbuild, @tgcloud/cli).",
   "scripts": {
     "build": "esbuild frontend/src/*.ts --outdir=frontend/dist",
+    "build:telegram": "node scripts/ci/build-telegram-mini-app.mjs",
     "check": "tsc --noEmit -p tsconfig.json",
-    "test:telegram": "node scripts/ci/test-telegram.mjs && node --experimental-vm-modules scripts/ci/test-telegram-users.mjs",
+    "test:telegram": "node scripts/ci/test-telegram.mjs && node --experimental-vm-modules scripts/ci/test-telegram-users.mjs && node --experimental-vm-modules scripts/ci/test-telegram-message.mjs",
+    "test:telegram-frontend": "node scripts/ci/test-telegram-frontend.mjs",
     "test:telegram-deploy": "node scripts/ci/test-telegram-deploy.mjs",
     "test:turso": "node scripts/ci/test-turso-importer.mjs && python3 scripts/turso/audit_schema.py --fixture --check",
     "tg:login": "cd backend/telegram && tgcloud login",
     "tg:status": "cd backend/telegram && tgcloud status",
     "tg:diff": "cd backend/telegram && tgcloud diff",
-    "tg:push": "cd backend/telegram && tgcloud push tgcloud",
+    "tg:push": "npm run build:telegram && cd backend/telegram && tgcloud push tgcloud dist",
+    "tg:push:code": "cd backend/telegram && tgcloud push tgcloud",
     "tg:migrate": "cd backend/telegram && tgcloud migrate",
     "tg:run": "cd backend/telegram && tgcloud run"
   },
   "devDependencies": {
-    "@tgcloud/cli": "^0.3.0",
-    "esbuild": "^0.25.0",
+    "@tgcloud/cli": "0.3.0",
+    "esbuild": "0.25.0",
     "typescript": "^5.6.0"
   }
 }

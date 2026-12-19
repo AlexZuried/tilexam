@@ -31,9 +31,18 @@
 #     vendored assets.
 #
 # Frontend only, by design: question content streams from the static shards
-# (and Turso), while user-facing APIs live on the Telegram-serverless bot
-# backend (backend/telegram - see docs/telegram.md). No [vars] here: the
-# frontend carries no server-side secrets.
+# (and the regular site's optional Turso path), while user-facing APIs live on
+# the Telegram-serverless bot backend (backend/telegram - see docs/telegram.md).
+# No [vars] here: the frontend carries no server-side secrets.
+#
+# IMPORTANT: this Pages project is NOT the canonical Telegram Mini App host.
+# Pages has no Telegram POST /api/<name> routes, so pointing BotFather here
+# causes HTTP 405. The Mini App is built with `npm run build:telegram` and
+# deployed by `npm run tg:push` to https://app<app_id>.tgcloud.ai/, where the
+# static page and API share an origin. A legacy /tg.html alias may remain on
+# Pages temporarily; after a Pages rebuild, old menu links can show the new safe
+# diagnostic. Update BotFather to the printed Telegram URL rather than adding a
+# browser/API proxy.
 
 name = "tilexam"
 compatibility_date = "2026-12-01"
