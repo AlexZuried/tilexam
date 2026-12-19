@@ -8,9 +8,10 @@ name: CI
 #   files (scripts/ci/check-bank.mjs) so a missing/corrupt shard or a stale
 #   manifest can never deploy - data.ts would show users the "question bank
 #   failed to load" banner instead.
-# telegram-tests: runs identity/grading/persistence regressions and rehearses the
-#   pinned Telegram CLI against a loopback mock with fake credentials. It uses no
-#   production secrets and makes no Telegram/Turso requests.
+# telegram-tests: runs identity/grading/persistence/bot-entry regressions,
+#   builds the Mini App and reproduces safe HTTP 405 diagnostics/retry behavior,
+#   and rehearses the pinned Telegram CLI against a loopback mock with fake
+#   credentials. It uses no production secrets and makes no Telegram/Turso requests.
 # turso-offline: checks importer batching/upserts/dry-run safety against a
 #   loopback mock and compares query plans in temporary SQLite; never live Turso.
 #
@@ -89,11 +90,16 @@ jobs:
         run: |
           npm run test:telegram
           find backend/telegram/tgcloud -name '*.js' -exec node --check {} \;
-      - name: Rehearse Telegram deployment offline
+      - name: Rehearse Telegram deployment and Mini App offline
         env:
           CLI_INSTALL_DIR: ${{ runner.temp }}/tgcloud-cli-test
+          BUILD_INSTALL_DIR: ${{ runner.temp }}/telegram-build-test
+          ESBUILD_MODULE: ${{ runner.temp }}/telegram-build-test/node_modules/esbuild/lib/main.js
         run: |
           npm install --prefix "$CLI_INSTALL_DIR" --no-save --ignore-scripts \
             --no-audit --no-fund --loglevel=error @tgcloud/cli@0.3.0
+          npm install --prefix "$BUILD_INSTALL_DIR" --no-save --ignore-scripts \
+            --no-audit --no-fund --loglevel=error esbuild@0.25.0
           node scripts/ci/test-telegram-deploy.mjs --cli \
             "$CLI_INSTALL_DIR/node_modules/@tgcloud/cli/bin/tgcloud.js"
+          node scripts/ci/test-telegram-frontend.mjs --esbuild-module "$ESBUILD_MODULE"
