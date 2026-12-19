@@ -684,8 +684,11 @@
     state.progress = payload.progress;
     state.recent = payload.recentAttempts || state.recent;
     state.profileError = '';
+    const displayName = payload.profile.displayName || 'Telegram learner';
     const name = $('#tg-user-name');
-    if (name) name.textContent = payload.profile.displayName || 'Telegram learner';
+    if (name) name.textContent = displayName;
+    const chip = $('#tg-user-chip');
+    if (chip) chip.setAttribute('aria-label', 'Open profile for ' + displayName);
     renderProfile();
     if (payload.profile.isAdmin && !state.adminLoaded && !state.adminLoading) loadAdminOverview();
   }

@@ -7,6 +7,7 @@
     "check": "tsc --noEmit -p tsconfig.json",
     "test:telegram": "node scripts/ci/test-telegram.mjs && node --experimental-vm-modules scripts/ci/test-telegram-users.mjs",
     "test:telegram-deploy": "node scripts/ci/test-telegram-deploy.mjs",
+    "test:turso": "node scripts/ci/test-turso-importer.mjs && python3 scripts/turso/audit_schema.py --fixture --check",
     "tg:login": "cd backend/telegram && tgcloud login",
     "tg:status": "cd backend/telegram && tgcloud status",
     "tg:diff": "cd backend/telegram && tgcloud diff",

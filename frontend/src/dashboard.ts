@@ -82,7 +82,7 @@
       '<div class="chart-card"><h3>Mock test history</h3><p class="chart-sub">Score percentage of your recent timed tests</p><div id="dash-mocks"></div></div>' +
       '</div>' +
 
-      '<div class="grid-2 mt-24">' +
+      '<div class="grid-2 mt-24" style="align-items:start">' +
       '<div class="chart-card"><h3>Focus areas</h3><p class="chart-sub">Chapters below 60% accuracy (min 3 attempts)</p><div id="dash-weak"></div></div>' +
       '<div class="chart-card"><h3>Recent activity</h3><p class="chart-sub">Your latest answered questions</p><div class="table-wrap"><table class="table"><thead><tr><th>Question</th><th>Mode</th><th>Result</th><th>When</th></tr></thead><tbody id="dash-recent"></tbody></table></div></div>' +
       '</div>';

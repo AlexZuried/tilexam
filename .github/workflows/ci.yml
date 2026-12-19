@@ -11,6 +11,8 @@ name: CI
 # telegram-tests: runs identity/grading/persistence regressions and rehearses the
 #   pinned Telegram CLI against a loopback mock with fake credentials. It uses no
 #   production secrets and makes no Telegram/Turso requests.
+# turso-offline: checks importer batching/upserts/dry-run safety against a
+#   loopback mock and compares query plans in temporary SQLite; never live Turso.
 #
 # Post-restructure (docs/DEPLOYMENT.md §6): the corpus-render job builds
 # frontend/src/*.ts to frontend/dist first - test.js loads the BUILT
@@ -63,6 +65,17 @@ jobs:
           node-version: 20
       - name: Bank integrity check
         run: node scripts/ci/check-bank.mjs
+
+  turso-offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+      - name: Importer wire safety and offline schema/query-plan checks
+        run: npm run test:turso
 
   telegram-tests:
     runs-on: ubuntu-latest

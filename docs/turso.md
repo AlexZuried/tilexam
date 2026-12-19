@@ -4,8 +4,12 @@ Turso stores the **question corpus** used by the Telegram backend. Telegram
 profiles, attempts, XP/levels, and streaks are stored separately in Telegram
 Serverless built-in SQLite through `sdk/db` (`backend/telegram/tgcloud/schema.js`).
 
-The regular Cloudflare Pages website remains static.  Its browser-local demo
+The regular Cloudflare Pages website remains static. Its browser-local demo
 accounts and localStorage progress are not the verified Telegram profile system.
+The existing regular-site optional Turso data path and static loading behavior
+are deliberately unchanged by this review. A later decision to rely on Turso
+must show a clear service error when it is unavailable; silently falling back to
+static questions would hide an outage and produce inconsistent state.
 
 ## Data ownership
 
@@ -114,7 +118,29 @@ fixtures and an in-memory SDK double.  A real staging Turso read, Telegram Mini
 App run, and reviewed Serverless migration remain release checks; none is
 performed implicitly by these commands.
 
-## 5. Publishing questions
+## 5. Review-only feed-order index
+
+`scripts/turso/migrations/002_question_feed_order.sql` proposes one additive
+index for the existing year-bank and Telegram-feed `ORDER BY` queries. It does
+not alter data or any Telegram identity/profile table. The Telegram plan can
+choose this index after constraining only `exam`, so validate the actual backend
+query with staging `EXPLAIN QUERY PLAN`, row comparisons, and write/storage-cost
+measurements before applying it. Do not treat local timings as a live benchmark.
+
+```bash
+npm run test:turso
+python3 scripts/turso/audit_schema.py --corpus --repeat 5 --check
+```
+
+`test:turso` mocks the loopback HTTP pipeline and checks request batching, true
+`ON CONFLICT ... DO UPDATE` upserts, dry-run/schema-only isolation, pre-wipe
+validation, and token non-disclosure. The auditor uses only temporary local
+SQLite databases (a deterministic fixture by default, or the full repository
+corpus) and checks schema invariants plus identical results before/after the
+proposed index. Neither command contacts Turso or deploys Telegram. No migration
+in this review has been applied to a live database.
+
+## 6. Publishing questions
 
 The existing bulk importer remains the corpus path.  The browser-local admin
 panel's optional publishing flow is a separate legacy administrative tool; it is
