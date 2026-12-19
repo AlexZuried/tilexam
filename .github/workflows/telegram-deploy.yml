@@ -1,0 +1,146 @@
+name: Telegram Serverless deploy
+
+# Deploy the reviewed backend whenever main changes. This workflow has no
+# pull_request trigger and refuses manual dispatches from other refs, so a PR
+# branch cannot consume production secrets or deploy itself.
+#
+# Required Actions secrets (values are never printed or committed):
+#   CLI_ACCESS_TOKEN     -> mapped to TGCLOUD_TOKEN for @tgcloud/cli
+#   TURSO_DATABASE_URL   -> question-bank HTTP URL
+#   TURSO_AUTH_TOKEN     -> server-side Turso token
+#   ADMIN_ID             -> canonical numeric Telegram user ID
+#   ACCOUNT_ID_SECRET    -> random server-only key, at least 32 UTF-8 bytes
+#
+# The runtime has no process.env. Secrets are therefore rendered only into a
+# temporary copy of tgcloud/lib/turso-config.js, never into the Git checkout.
+# The CLI is pinned, debug logging is disabled, and the API origin is fixed.
+# `push tgcloud` is targeted: remote-only modules, static hosting, and schedules
+# are retained. No --force and no `tgcloud migrate` (or other migration command)
+# is used; schema changes always require a separate reviewed operation.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: telegram-serverless-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TG_CLOUD_API_URL: https://cloud.telegram.org
+      TGCLOUD_BETA: ''
+      TGCLOUD_DEBUG: ''
+      TGCLOUD_NO_PAGER: '1'
+      TGCLOUD_ASSUME_TTY: ''
+      FORCE_COLOR: '0'
+    steps:
+      - name: Checkout the exact main revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+
+      - name: Test Telegram backend before deployment
+        run: |
+          npm run test:telegram
+          find backend/telegram/tgcloud -name '*.js' -exec node --check {} \;
+
+      - name: Install the pinned Telegram CLI outside the checkout
+        run: |
+          CLI_INSTALL_DIR="$RUNNER_TEMP/tgcloud-cli"
+          CLI_BIN="$CLI_INSTALL_DIR/node_modules/@tgcloud/cli/bin/tgcloud.js"
+          DEPLOY_PROJECT_DIR="$RUNNER_TEMP/telegram-project"
+          export CLI_INSTALL_DIR CLI_BIN DEPLOY_PROJECT_DIR
+          npm install --prefix "$CLI_INSTALL_DIR" --no-save --ignore-scripts \
+            --no-audit --no-fund --loglevel=error @tgcloud/cli@0.3.0
+          installed="$(node -p "require(process.env.CLI_INSTALL_DIR + '/node_modules/@tgcloud/cli/package.json').version")"
+          if [ "$installed" != "0.3.0" ]; then
+            echo "Unexpected Telegram CLI version; refusing to deploy" >&2
+            exit 1
+          fi
+          node "$CLI_BIN" --version
+          printf '%s\n' \
+            "CLI_INSTALL_DIR=$CLI_INSTALL_DIR" \
+            "CLI_BIN=$CLI_BIN" \
+            "DEPLOY_PROJECT_DIR=$DEPLOY_PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Rehearse deployment against the offline mock
+        run: node scripts/ci/test-telegram-deploy.mjs --cli "$CLI_BIN"
+
+      - name: Validate secrets and prepare an isolated runtime copy
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.CLI_ACCESS_TOKEN }}
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          ADMIN_ID: ${{ secrets.ADMIN_ID }}
+          ACCOUNT_ID_SECRET: ${{ secrets.ACCOUNT_ID_SECRET }}
+        run: |
+          umask 077
+          node scripts/ci/prepare-telegram-deploy.mjs --check
+          if [ -e "$DEPLOY_PROJECT_DIR" ]; then
+            echo "Temporary deployment path already exists; refusing to reuse it" >&2
+            exit 1
+          fi
+          cp -a backend/telegram "$DEPLOY_PROJECT_DIR"
+          chmod 700 "$DEPLOY_PROJECT_DIR"
+          node scripts/ci/prepare-telegram-deploy.mjs --project-dir "$DEPLOY_PROJECT_DIR"
+          node --check "$DEPLOY_PROJECT_DIR/tgcloud/lib/turso-config.js"
+
+      - name: Fetch the remote revision without changing working files
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.CLI_ACCESS_TOKEN }}
+        run: |
+          umask 077
+          cd "$DEPLOY_PROJECT_DIR"
+          node "$CLI_BIN" fetch
+
+      - name: Show the non-content deployment plan
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.CLI_ACCESS_TOKEN }}
+        run: |
+          umask 077
+          cd "$DEPLOY_PROJECT_DIR"
+          node "$CLI_BIN" status
+
+      - name: Push only tgcloud code with concurrency protection
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.CLI_ACCESS_TOKEN }}
+        run: |
+          umask 077
+          cd "$DEPLOY_PROJECT_DIR"
+          node "$CLI_BIN" push tgcloud
+
+      - name: Remove temporary runtime configuration
+        if: always()
+        run: |
+          if [ -z "$DEPLOY_PROJECT_DIR" ]; then
+            echo "No temporary Telegram project was created"
+            exit 0
+          fi
+          case "$DEPLOY_PROJECT_DIR" in
+            "$RUNNER_TEMP"/telegram-project)
+              if [ -d "$DEPLOY_PROJECT_DIR" ]; then
+                chmod -R u+rwX "$DEPLOY_PROJECT_DIR"
+                rm -rf -- "$DEPLOY_PROJECT_DIR"
+              fi
+              ;;
+            *)
+              echo "Refusing to clean an unexpected temporary path" >&2
+              exit 1
+              ;;
+          esac

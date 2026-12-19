@@ -27,6 +27,7 @@ frontend/               static site — the Cloudflare Pages output dir
 backend/telegram/       Telegram serverless bot backend (tgcloud)
   tgcloud.jsonc         project config
   tgcloud/              endpoints/ handlers/ lib/ schema.js (see docs/telegram.md)
+  migrations/           manual review-only SQL; never applied by local tests
 data/                   source question banks (NOT served; regeneration inputs)
 docs/                   DEPLOYMENT / telegram / turso / UX-AUDIT guides
 scripts/                split_bank.py, restructure.mjs, turso/upload.mjs, ci/, corpus-test/
@@ -40,33 +41,44 @@ package.json            build/check scripts + @tgcloud/cli, esbuild, typescript
 npm install
 npm run build     # esbuild frontend/src/*.ts -> frontend/dist/*.js
 npm run check     # tsc --noEmit over frontend/src
+npm run test:telegram  # offline identity/grading/profile/endpoint fixtures
 
 cd frontend
 python3 -m http.server 8080
 # open http://localhost:8080 (dist/ must exist first)
 ```
 
-## Telegram Mini App (the gated question feed)
+## Telegram Mini App (practice + saved profile/progress)
 
 Open the bot's `/practice` command or menu button →
-`https://tilexam.pages.dev/tg.html`. The Telegram platform verifies the Mini
+`https://maxelit.pages.dev/tg.html`. The Telegram platform verifies the Mini
 App's `initData` **before any backend code runs**, so the feed is exclusively
 for Telegram users — opening the page in a plain browser shows a lock screen
 and performs zero endpoint calls.
 
 - **8 questions per page**, fixed server-side; exam tabs for JEE Main,
   JEE Advanced and NEET.
-- **Auto-verified users**: every fetch upserts the platform-verified identity
-  into Turso `users` — `user_id` **and** `username` are stored and refreshed.
+- **Automatic Telegram profiles**: the first verified visit creates a Serverless
+  SQLite profile with a non-sequential numeric account ID and refreshes the
+  Telegram display name/username on later visits.  Private Telegram IDs never
+  become browser profile fields.
+- **Persistent progress**: attempts, correct-answer XP, increasing level
+  thresholds and streaks are saved in Serverless SQLite and restored after
+  reopening. Incorrect and self-assessed attempts earn 0 XP. Questions still
+  come from Turso through Telegram Serverless.
 - **Question counts are admin-only**: the backend returns totals / per-exam
   counts only when the caller's Telegram id equals `ADMIN_ID`; everyone else
   gets plain Prev/Next pagination with no counts.
 - Setup: fill `backend/telegram/tgcloud/lib/turso-config.js` locally
-  (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `ADMIN_ID` — your numeric Telegram
-  id, discoverable via the bot's `/id` command), keep it out of git with
-  `git update-index --skip-worktree`, then `npm run tg:push` +
-  `npm run tg:migrate`. Bot commands: `/start`, `/practice`, `/id`, `/stats`
-  (counts, admin only). Full walkthrough: `docs/telegram.md`.
+  (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `ADMIN_ID`, and a random
+  `ACCOUNT_ID_SECRET`), keep it out of git with `git update-index --skip-worktree`,
+  then intentionally run `npm run tg:push` (targeted, code-only). Review/apply
+  the schema separately with `npm run tg:migrate`. Alternatively,
+  `.github/workflows/telegram-deploy.yml` deploys automatically on `main` using
+  the `CLI_ACCESS_TOKEN`, Turso, admin, and account-key Actions secrets; merging
+  that workflow activates live deployment. Bot commands: `/start`, `/practice`,
+  `/id`, `/stats` (counts, admin only). Full walkthrough: `docs/telegram.md`;
+  future member-number/RBAC design: `ideas.md`.
 
 ## The question pipeline
 
@@ -103,7 +115,8 @@ admin is separate: set `ADMIN_ID` in the backend config (see above).
 
 > Authentication, bookmarks and analytics are intentionally front-end only
 > (localStorage) to keep the web plane deployable anywhere as a static site.
-> Telegram users get server-side progress (Turso) via the Mini App.
+> Telegram users get server-side progress in Telegram Serverless SQLite via the
+> Mini App; Turso remains the question bank.
 
 ## Question data format (schema v2)
 
@@ -172,8 +185,10 @@ zero third-party font or CDN requests.
 
 ## Roadmap
 
-- Telegram Mini App backend — **shipped** (`backend/telegram/`)
-- attempts / bookmarks / results endpoints (contract in `docs/telegram.md`)
+- Telegram Mini App backend — **implemented in this working tree** (`backend/telegram/`)
+- automatic profiles, mobile progress, persistent attempts — **implemented; not deployed by local tests**
+- top-admin member-number approval and officer/sergeant/vice-commander RBAC — see `ideas.md`
+- attempts / bookmarks / results for the separate regular web backend — later phase
 - Hindi and other language variants
 - Web backend with the same endpoint contract (progress linked `tg_id ↔ email`)
 - Import/export of bookmark lists and custom banks (JSON download/upload)

@@ -26,7 +26,7 @@
    Manifest shard paths are PUBLIC URL paths ("data/banks/...") - on disk the
    shards live under frontend/data/banks; resolveRepoPath() handles both the
    pre- and post-restructure layouts. Idempotent: papers/questions are
-   upserted (INSERT OR REPLACE keyed by (exam, paper_id) and question uid),
+   upserted (ON CONFLICT DO UPDATE keyed by (exam, paper_id) and question uid),
    so re-running after a corpus refresh simply updates changed questions and
    leaves user data untouched. */
 
@@ -182,11 +182,10 @@ const SCHEMA = [
   'CREATE INDEX IF NOT EXISTS idx_questions_exam_year ON questions (exam, year)',
   'CREATE INDEX IF NOT EXISTS idx_questions_exam_subject ON questions (exam, subject)',
   'CREATE INDEX IF NOT EXISTS idx_questions_exam_chapter ON questions (exam, chapter)',
-  /* ... and the user tables (docs/turso.md section 3) that the Telegram
-     serverless backend writes on every Mini App fetch (tgcloud/lib/users.js)
-     and that the future web backend will write too. The browser never
-     touches these. Without them every getMeta/getQuestions call would fail
-     with "no such table: users" - so they are part of the base schema. */
+  /* Legacy optional web-user tables are retained for backward compatibility
+     with older installations.  The Telegram Mini App no longer writes these:
+     its profiles, attempts, XP and levels live in Serverless SQLite.
+     Do not drop existing tables as part of a corpus upload. */
   `CREATE TABLE IF NOT EXISTS users (
     id         TEXT PRIMARY KEY,
     tg_id      INTEGER UNIQUE,
@@ -233,8 +232,7 @@ const SCHEMA = [
 ];
 
 /* ---------- corpus collection ---------- */
-function collectPapers() {
-  const out = [];
+function* collectPapers() {
   const manifestPath = resolveRepoPath(path.join('data', 'banks', 'index.json'));
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
   for (const [exam, years] of Object.entries(manifest.years || {})) {
@@ -244,7 +242,7 @@ function collectPapers() {
       const file = resolveRepoPath(ym.file);
       const data = JSON.parse(readFileSync(file, 'utf8'));
       const papers = (((data.questions || {})[exam] || {})[year]) || [];
-      papers.forEach(paper => out.push({ exam, year: String(year), paper, from: ym.file }));
+      for (const paper of papers) yield { exam, year: String(year), paper, from: ym.file };
     }
   }
   // eager general banks (SSC CGL, IBPS PO, ...) - same bank-file shape
@@ -256,17 +254,34 @@ function collectPapers() {
       if (opts.exam && exam !== opts.exam) continue;
       for (const [year, papers] of Object.entries(years)) {
         if (opts.year && String(year) !== String(opts.year)) continue;
-        papers.forEach(paper => out.push({ exam, year: String(year), paper, from: 'data/' + f }));
+        for (const paper of papers) yield { exam, year: String(year), paper, from: 'data/' + f };
       }
     }
   }
-  return out;
+}
+
+/* Validate and count in one pass without retaining the corpus or its encoded
+   SQL statements. Uploads use a second pass so schema creation and the explicit
+   --wipe still happen only after every input shard has parsed successfully. */
+function scanCorpus() {
+  let papers = 0, questions = 0;
+  for (const { paper, from } of collectPapers()) {
+    if (!paper || !paper.id) throw new Error('Paper without an id in ' + from);
+    papers++;
+    for (const [subject, list] of Object.entries(paper.subjects || {})) {
+      for (const q of list || []) {
+        if (!q || !q.id) throw new Error('Question without an id in ' + from + ' / ' + paper.id + ' / ' + subject);
+        questions++;
+      }
+    }
+  }
+  return { papers, questions, statements: papers + questions };
 }
 
 function paperStatements(exam, year, paper) {
   const slugExam = String(exam).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'untitled';
   const stmts = [{
-    sql: 'INSERT OR REPLACE INTO papers (exam, year, paper_id, title, date, languages, listed, subject_counts, pdf_url, url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    sql: 'INSERT INTO papers (exam, year, paper_id, title, date, languages, listed, subject_counts, pdf_url, url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(exam, paper_id) DO UPDATE SET year=excluded.year, title=excluded.title, date=excluded.date, languages=excluded.languages, listed=excluded.listed, subject_counts=excluded.subject_counts, pdf_url=excluded.pdf_url, url=excluded.url',
     args: [
       exam, year, paper.id, paper.title || paper.id, paper.date || '',
       JSON.stringify(paper.languages || []),
@@ -278,7 +293,7 @@ function paperStatements(exam, year, paper) {
   for (const [subj, list] of Object.entries(paper.subjects || {})) {
     for (const q of list || []) {
       stmts.push({
-        sql: 'INSERT OR REPLACE INTO questions (uid, exam, year, paper_id, subject, number, chapter, type, difficulty, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        sql: 'INSERT INTO questions (uid, exam, year, paper_id, subject, number, chapter, type, difficulty, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET exam=excluded.exam, year=excluded.year, paper_id=excluded.paper_id, subject=excluded.subject, number=excluded.number, chapter=excluded.chapter, type=excluded.type, difficulty=excluded.difficulty, data=excluded.data',
         args: [
           slugExam + '/' + paper.id + '/' + q.id,
           exam, year, paper.id, subj,
@@ -301,17 +316,22 @@ async function main() {
   if (opts.year) console.log('  year     : ' + opts.year);
   console.log('');
 
-  const papers = collectPapers();
-  let questionRows = 0;
-  const allStatements = [];
-  for (const { exam, year, paper, from } of papers) {
-    const stmts = paperStatements(exam, year, paper);
-    questionRows += stmts.length - 1;
-    allStatements.push(...stmts);
+  // Schema-only historically parsed the entire corpus before doing any work.
+  // It needs credentials and the schema, not the question JSON.
+  if (opts.schemaOnly) {
+    if (opts.dryRun) {
+      console.log('Dry run complete - no HTTP calls made (schema only).');
+      return;
+    }
+    console.log('  creating schema (if missing)...');
+    await execBatch(SCHEMA.map(sql => ({ sql, args: [] })), 'schema');
+    console.log('Schema created (bank + retained legacy web tables). Done in ' + ((Date.now() - t0) / 1000).toFixed(1) + 's.');
+    return;
   }
-  console.log('  collected: ' + papers.length + ' papers, ' + questionRows.toLocaleString() + ' questions, ' + allStatements.length + ' statements');
-  console.log('');
 
+  const summary = scanCorpus();
+  console.log('  collected: ' + summary.papers + ' papers, ' + summary.questions.toLocaleString() + ' questions, ' + summary.statements.toLocaleString() + ' statements');
+  console.log('');
   if (opts.dryRun) {
     console.log('Dry run complete - no HTTP calls made. Re-run without --dry-run to upload.');
     return;
@@ -319,21 +339,38 @@ async function main() {
 
   console.log('  creating schema (if missing)...');
   await execBatch(SCHEMA.map(sql => ({ sql, args: [] })), 'schema');
-  if (opts.schemaOnly) {
-    console.log('Schema created (bank + user tables). Done in ' + ((Date.now() - t0) / 1000).toFixed(1) + 's.');
-    return;
-  }
-
   if (opts.wipe) {
-    console.log('  --wipe: clearing existing rows...');
+    console.log('  --wipe: clearing existing rows (explicit destructive flag)...');
     await execBatch([
       { sql: 'DELETE FROM questions', args: [] },
       { sql: 'DELETE FROM papers', args: [] }
     ], 'wipe');
   }
 
-  console.log('  uploading (' + opts.batch + ' statements per request)...');
-  await execBatch(allStatements, 'corpus');
+  // Bound memory to one request plus the current paper instead of retaining
+  // every raw question and every encoded statement for the whole corpus.
+  console.log('  uploading (' + opts.batch + ' statements per request, streaming)...');
+  let pending = [];
+  let uploadedPapers = 0, uploadedQuestions = 0;
+  for (const { exam, year, paper } of collectPapers()) {
+    const stmts = paperStatements(exam, year, paper);
+    uploadedPapers++;
+    uploadedQuestions += stmts.length - 1;
+    for (const stmt of stmts) {
+      pending.push(stmt);
+      if (pending.length === opts.batch) {
+        await execBatch(pending, 'corpus');
+        pending = [];
+      }
+    }
+    if (uploadedPapers % 50 === 0) {
+      console.log('  progress : ' + uploadedPapers + '/' + summary.papers + ' papers, ' + uploadedQuestions.toLocaleString() + ' questions');
+    }
+  }
+  if (pending.length) await execBatch(pending, 'corpus');
+  if (uploadedPapers !== summary.papers || uploadedQuestions !== summary.questions) {
+    throw new Error('Corpus changed between validation and upload; no totals reported. Re-run the importer.');
+  }
 
   const secs = ((Date.now() - t0) / 1000).toFixed(1);
   const [verify] = await pipeline([{
@@ -341,14 +378,13 @@ async function main() {
     args: []
   }]);
   console.log('');
-  console.log('  uploaded : ' + papers.length + ' papers, ' + questionRows.toLocaleString() + ' questions in ' + secs + 's (' + httpCalls + ' HTTP calls)');
+  console.log('  uploaded : ' + uploadedPapers + ' papers, ' + uploadedQuestions.toLocaleString() + ' questions in ' + secs + 's (' + httpCalls + ' HTTP calls)');
   console.log('  DB totals: ' + verify.rows[0][0] + ' papers, ' + Number(verify.rows[0][1]).toLocaleString() + ' questions');
   console.log('');
   console.log('Next steps:');
   console.log('  1. Telegram Mini App: fill backend/telegram/tgcloud/lib/turso-config.js locally');
-  console.log('     (TURSO_DATABASE_URL + WRITE token + ADMIN_ID), then: npx tgcloud push');
-  console.log('  2. The web frontend needs nothing - it serves the static shards and no');
-  console.log('     token ever ships to the browser.');
+  console.log('     (Turso URL + WRITE token + ADMIN_ID + ACCOUNT_ID_SECRET), then: npx tgcloud push tgcloud');
+  console.log('  2. Review docs/turso.md before applying any optional index migration.');
 }
 
 main().catch(err => {

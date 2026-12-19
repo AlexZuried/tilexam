@@ -3,7 +3,8 @@
    command and shows the button too; /id tells you your numeric Telegram user
    id (set it as ADMIN_ID in tgcloud/lib/turso-config.js to become the admin);
    /stats shows per-exam question counts to the ADMIN ONLY - everyone else
-   gets a polite refusal. Other text gets a short hint pointing at /practice
+   gets a polite refusal. The Mini App creates a profile and saves progress on
+   the first verified visit. Other text gets a short hint pointing at /practice
    and /help. The bot token is NOT in this code - api.* calls run on
    Telegram's own infrastructure with the platform's own credentials. */
 
@@ -16,22 +17,22 @@ const MINI_APP_URL = 'https://maxelit.pages.dev/tg.html';
 
 const APP_KEYBOARD = {
   inline_keyboard: [[
-    { text: 'Open practice - 8 questions per page', web_app: { url: MINI_APP_URL } }
+    { text: 'Open practice + my progress', web_app: { url: MINI_APP_URL } }
   ]]
 };
 
 const HELP_TEXT = [
   'Tilexam bot - commands',
   '',
-  '/practice - open the question feed (8 per page, JEE Main / JEE Advanced / NEET)',
+  '/practice - open practice + your saved profile/progress (8 questions per page)',
   '/start - same as /practice',
   '/help - this message',
   '/id - show your numeric Telegram user id',
   '/stats - per-exam question counts (admin only)',
   '',
-  'The button below opens the practice app: your Telegram identity signs you',
-  'in automatically - no account, no password. Tap it any time, or just send',
-  '/practice.'
+  'The button below opens the practice app: your verified Telegram identity',
+  'creates your profile automatically and saves progress for your next visit.',
+  'Tap it any time, or just send /practice.'
 ].join('\n');
 
 export default async function (message) {
@@ -43,7 +44,7 @@ export default async function (message) {
   if (lower.startsWith('/start') || lower.startsWith('/practice')) {
     await api.sendMessage({
       chat_id: chatId,
-      text: 'Welcome to Tilexam! Practice JEE Main, JEE Advanced and NEET questions - 8 per page, right inside Telegram.',
+      text: 'Welcome to Tilexam! Practice JEE Main, JEE Advanced and NEET questions - 8 per page. Your profile and progress are saved automatically for your next visit.',
       reply_markup: APP_KEYBOARD
     });
     return;
@@ -69,7 +70,7 @@ export default async function (message) {
       return;
     }
     if (!configured()) {
-      await api.sendMessage({ chat_id: chatId, text: 'Database not configured yet - fill tgcloud/lib/turso-config.js locally and run npx tgcloud push.' });
+      await api.sendMessage({ chat_id: chatId, text: 'Database not configured yet - fill tgcloud/lib/turso-config.js locally and run npx tgcloud push tgcloud.' });
       return;
     }
     const res = await query('SELECT exam, COUNT(*) FROM questions GROUP BY exam');

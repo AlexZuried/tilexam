@@ -1,27 +1,23 @@
-/* Tilexam - tg-app.ts
-   Telegram Mini App question feed (tg.html): 8 questions per page, fetched
-   ONLY through the bot's serverless endpoints (backend/telegram/tgcloud/
-   endpoints/getQuestions.js + getMeta.js running on Telegram's servers,
-   querying Turso).
-
-   The call itself is Telegram-gated: the platform verifies initData and
-   rejects every caller outside the bot's Mini App with 401 BEFORE our
-   endpoint code runs. Without initData (plain browser visit) this page
-   stays locked - there is no shard fallback here on purpose, so the gated
-   feed is never exposed to the open web.
-
-   Question counts are admin-only: the backend returns `total` / `pages` /
-   per-exam counts ONLY to ADMIN_ID (backend/telegram/tgcloud/lib/
-   turso-config.js). Everyone else gets `hasMore` instead - the UI below
-   renders plain Prev/Next pagination with no totals whenever the counts
-   are absent. */
+/* Tilexam Telegram Mini App.
+ *
+ * The browser never supplies identity to the backend: Telegram verifies
+ * initData before every endpoint call.  Questions come from Turso through
+ * Telegram Serverless; profiles, attempts, XP and levels come from the bot's
+ * built-in SQLite database. No database credential or
+ * account-ID secret is included in this file.
+ */
 'use strict';
 
 (function () {
-  const PAGE_SIZE = 8;                 // must match endpoints/getQuestions.js
+  const PAGE_SIZE = 8;
   const EXAMS: string[] = ['JEE Main', 'JEE Advanced', 'NEET'];
 
-  /* ---------- wire shapes (endpoints/getQuestions.js, getMeta.js) ---------- */
+  interface Grading {
+    mode: string;
+    answerType: string;
+    answerInferred?: boolean;
+  }
+
   interface FeedQuestion {
     uid: string;
     exam: string;
@@ -34,6 +30,7 @@
     type?: string;
     difficulty?: string;
     data: any;
+    grading?: Grading;
   }
 
   interface FeedResponse {
@@ -44,19 +41,60 @@
     limit: number;
     hasMore?: boolean;
     questions?: FeedQuestion[];
-    /* admin-only fields - absent for everyone else */
     pages?: number;
     total?: number;
   }
 
-  interface FeedMetaResponse {
-    ok: boolean;
-    user?: { name: string };
-    exams?: Record<string, number>;   // admin only
+  interface Profile {
+    accountId: number;
+    username: string;
+    displayName: string;
+    role: string;
+    isAdmin: boolean;
+    memberNumber?: string | null;
+    memberNumberStatus?: string;
+    createdAt: number;
+    lastSeenAt: number;
   }
 
-  /* Canonical display shape - same fields as data.ts produces for static
-     shards, so the MX.UI renderers work unchanged. */
+  interface Progress {
+    attempts: number;
+    correct: number;
+    accuracy: number;
+    xp: number;
+    xpPerCorrectAnswer: number;
+    level: number;
+    currentStreak: number;
+    longestStreak: number;
+    levelFloorXp: number;
+    nextLevelXp: number;
+    xpIntoLevel: number;
+    xpForNextLevel: number;
+    levelProgress: number;
+  }
+
+  interface SavedAttempt {
+    id: string;
+    questionUid?: string;
+    answer?: any;
+    correct: boolean;
+    gradeable?: boolean;
+    gradingMode: string;
+    xpAwarded: number;
+    mode?: string;
+    createdAt?: number;
+    correctLabels?: string[];
+    answerInferred?: boolean;
+    answerText?: string;
+  }
+
+  interface ProfilePayload {
+    ok?: boolean;
+    profile: Profile;
+    progress: Progress;
+    recentAttempts?: SavedAttempt[];
+  }
+
   interface NormalizedQuestion {
     uid: string;
     exam: string;
@@ -84,32 +122,48 @@
     hasSolution: boolean;
     custom: boolean;
     qid?: string;
+    grading: Grading;
+    attempt?: SavedAttempt;
+    selected: string[];
+    integerValue: string;
+    attemptId?: string;
+    revealed: boolean;
+    selfPrompt: boolean;
+    submitting: boolean;
   }
 
   const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
   const initData: string = tg && typeof tg.initData === 'string' ? tg.initData : '';
-  const tgUser = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) || null;
-
   const state = {
     exam: EXAMS[0],
     subject: '',
     page: 1,
-    pages: 0,        // 0 = counts hidden (non-admin); set only for ADMIN_ID
-    total: 0,        // 0 = counts hidden (non-admin)
+    pages: 0,
+    total: 0,
     hasMore: true,
-    loading: false
+    loading: false,
+    view: 'practice',
+    profile: null as Profile | null,
+    progress: null as Progress | null,
+    recent: [] as SavedAttempt[],
+    profileError: '',
+    adminLoaded: false,
+    adminLoading: false
   };
-  const current = new Map<string, NormalizedQuestion>();   // uid -> canonical question (this page only)
+  const current = new Map<string, NormalizedQuestion>();
+  let pageQuestions: NormalizedQuestion[] = [];
   let booted = false;
+  let feedSequence = 0;
+  let profileSequence = 0;
 
   const { $, escapeHTML } = MX;
-  const { icon, emptyState, questionHeadHTML, optionsStaticHTML, explanationHTML } = MX.UI;
+  const { icon, emptyState, questionHeadHTML, explanationHTML, toast } = MX.UI;
 
   /* ---------- Telegram-gated endpoint calls ---------- */
   function callEndpoint(name: string, input: any): Promise<any> {
     return new Promise((resolve, reject) => {
       if (!tg || !tg.Serverless || typeof tg.Serverless.call !== 'function') {
-        const e = new Error('The Telegram Serverless bridge is unavailable - update Telegram, or open this page via the bot menu.');
+        const e: any = new Error('The Telegram Serverless bridge is unavailable. Update Telegram or open this page via the bot menu.');
         e.type = 'NO_BRIDGE';
         reject(e);
         return;
@@ -117,51 +171,73 @@
       try {
         tg.Serverless.call(name, input || {}, (err: any, result: any) => {
           if (err) {
-            const e = new Error(err.message || 'Endpoint call failed');
-            e.type = err.type || 'ERROR';
+            const e: any = new Error(err.message || 'Endpoint call failed');
+            e.type = (err.parameters && err.parameters.code) || err.code || err.type || 'ERROR';
+            e.errorType = err.type || '';
             e.parameters = err.parameters || null;
             reject(e);
-          } else resolve(result);
+          } else {
+            // Current Telegram clients unwrap `result`; accept the raw envelope
+            // too so older clients do not break the profile contract.
+            const value = result && result.ok === true && result.result &&
+              typeof result.result === 'object' && !result.profile && !result.questions
+              ? result.result : result;
+            resolve(value);
+          }
         });
       } catch (e) { reject(e); }
     });
   }
 
-  /* ---------- raw source question -> canonical shape ---------- */
+  function randomId(): string {
+    const bytes = new Uint8Array(18);
+    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function textOf(value: any): string {
+    return Array.isArray(value) ? value.join('\n') : String(value == null ? '' : value);
+  }
+
   function prettifySlug(slug: string): string {
     return String(slug || 'general').replace(/-/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase());
   }
 
-  function chapterDisplay(exam: string, chapter: string): string {
-    const m = MX.Bank && MX.Bank.manifestInfo ? MX.Bank.manifestInfo() : null;
-    const byExam = m && m.chapters && m.chapters[exam];
-    if (byExam) {
-      for (const subj of Object.keys(byExam)) {
-        const c = byExam[subj] && byExam[subj][chapter];
-        if (c && c.name) return c.name;
-      }
-    }
+  function chapterDisplay(_exam: string, chapter: string): string {
+    // Deliberately do not load data.js here: its ready promise fetches eager
+    // question shards.  The Mini App's only question path is Serverless.
     return prettifySlug(chapter || 'general');
   }
 
+  /* ---------- Raw Turso question -> display shape ---------- */
   function normalizeRow(row: FeedQuestion): NormalizedQuestion {
     const q = row.data || {};
     const options = ((q.question && q.question.options) || []).map((o: any, i: number) => ({
-      label: o.label || String.fromCharCode(65 + i),
-      text: (o.text || []).join('\n'),
+      label: String(o.label || String.fromCharCode(65 + i)),
+      text: textOf(o.text),
       correct: !!o.correct
     }));
     let correctLabels: string[] = options.filter((o: any) => o.correct).map((o: any) => o.label);
     const answer = (q.solution && q.solution.answer) || {};
     if (!correctLabels.length && Array.isArray(answer.correct_options) && answer.correct_options.length) {
-      correctLabels = answer.correct_options.slice();
+      correctLabels = answer.correct_options.map(String);
     }
-    const answerText = Array.isArray(answer.text) ? answer.text.join(', ') : '';
-    const solutionText = q.solution && q.solution.text ? q.solution.text.join('\n') : '';
+    const answerText = Array.isArray(answer.text) ? answer.text.join(', ') : textOf(answer.text);
+    const solutionText = q.solution && q.solution.text ? textOf(q.solution.text) : '';
+    const type = row.type || q.type || 'mcq';
+    const grading: Grading = row.grading || {
+      mode: correctLabels.length || (type === 'integer' && /-?\d/.test(answerText)) ? 'server' : 'self',
+      answerType: type === 'integer' ? 'integer' : 'choice',
+      answerInferred: false
+    };
     return {
       uid: row.uid,
       exam: row.exam,
-      examSlug: (MX.slugify ? MX.slugify(row.exam) : String(row.exam).toLowerCase().replace(/[^a-z0-9]+/g, '-')),
+      examSlug: MX.slugify ? MX.slugify(row.exam) : String(row.exam).toLowerCase().replace(/[^a-z0-9]+/g, '-'),
       year: String(row.year),
       paperId: row.paper_id,
       paperTitle: row.paper_title || row.paper_id,
@@ -169,83 +245,266 @@
       subject: row.subject,
       chapter: row.chapter || 'general',
       chapterDisplay: chapterDisplay(row.exam, row.chapter || 'general'),
-      number: row.number || '',
-      type: row.type || 'mcq',
+      number: String(row.number || ''),
+      type,
       difficulty: row.difficulty || 'Moderate',
       marks: Array.isArray(q.marks) && q.marks.length === 2 ? q.marks : [1, 0],
-      text: ((q.question && q.question.text) || []).join('\n'),
-      images: (q.question && Array.isArray(q.question.images)) ? q.question.images : [],
+      text: textOf(q.question && q.question.text),
+      images: q.question && Array.isArray(q.question.images) ? q.question.images : [],
       options,
-      hasAnswer: correctLabels.length > 0 || /-?\d/.test(answerText),
+      hasAnswer: grading.mode === 'server' || correctLabels.length > 0 || /-?\d/.test(answerText),
       correctLabels,
-      answerInferred: false,
+      answerInferred: !!grading.answerInferred,
       answerText,
       solutionText,
-      solutionImages: (q.solution && Array.isArray(q.solution.images)) ? q.solution.images : [],
-      hasSolution: !!(q.solution && q.solution.text && q.solution.text.length),
+      solutionImages: q.solution && Array.isArray(q.solution.images) ? q.solution.images : [],
+      hasSolution: !!solutionText,
       custom: false,
-      qid: q.id
+      qid: q.id,
+      grading,
+      selected: [],
+      integerValue: '',
+      revealed: false,
+      selfPrompt: false,
+      submitting: false
     };
   }
 
-  /* ---------- rendering ---------- */
-  /* The MX.UI helpers handle math internally on the pyq page; this guarded
-     hook is a no-op safety net when they don't. */
-  function renderMath(scope: any) {
-    if (!(window.MX && MX.Math)) return;
-    try {
-      if (typeof MX.Math.renderAll === 'function') MX.Math.renderAll(scope);
-      else if (typeof MX.Math.render === 'function') MX.Math.render(scope);
-      else if (typeof MX.Math.typeset === 'function') MX.Math.typeset(scope);
-    } catch (e) { /* best effort */ }
+  /* ---------- Question rendering and interaction ---------- */
+  function findCard(uid: string): HTMLElement | null {
+    const cards = document.querySelectorAll('#tg-list .q-card');
+    for (let i = 0; i < cards.length; i++) {
+      const card = cards[i] as HTMLElement;
+      if (card.dataset.uid === uid) return card;
+    }
+    return null;
+  }
+
+  function optionHTML(q: NormalizedQuestion, option: { label: string; text: string; correct: boolean }): string {
+    const attempted = !!q.attempt;
+    const selected = q.selected.indexOf(option.label) >= 0;
+    const serverGraded = attempted && q.attempt && q.attempt.gradeable !== false;
+    const isCorrect = serverGraded && q.correctLabels.indexOf(option.label) >= 0;
+    const isWrong = serverGraded && selected && q.correctLabels.length > 0 && !isCorrect;
+    const classes = ['opt'];
+    if (selected) classes.push('is-selected');
+    if (isCorrect) classes.push('is-correct');
+    if (isWrong) classes.push('is-wrong');
+    return '<button type="button" class="' + classes.join(' ') + '" data-option="' + escapeHTML(option.label) + '"' +
+      ' aria-pressed="' + (selected ? 'true' : 'false') + '"' + (attempted || q.submitting ? ' disabled' : '') + '>' +
+      '<span class="opt-label">' + escapeHTML(option.label) + '</span>' +
+      '<span class="opt-text">' + MX.UI.mrender(option.text) + '</span>' +
+      '<span class="opt-state">' + icon(isWrong ? 'x' : 'check', 18) + '</span></button>';
+  }
+
+  function responseFor(q: NormalizedQuestion): any {
+    if (q.type === 'integer') return { type: 'integer', value: q.integerValue };
+    if (q.options.length) return { type: 'choice', values: q.selected.slice() };
+    return null;
+  }
+
+  function answerAreaHTML(q: NormalizedQuestion): string {
+    const attempted = !!q.attempt;
+    const disabled = attempted || q.submitting;
+    if (q.type === 'integer' || q.grading.answerType === 'integer') {
+      return '<div class="tg-integer-row"><input class="input" data-integer-input type="text" inputmode="decimal" ' +
+        'autocomplete="off" placeholder="Enter a numeric answer" value="' + escapeHTML(q.integerValue) + '"' +
+        (disabled ? ' disabled' : '') + ' aria-label="Your numeric answer">' +
+        (!attempted && q.grading.mode === 'server' ? '<button class="btn btn--primary" type="button" data-action="submit"' +
+          (q.submitting ? ' disabled' : '') + '>' + (q.submitting ? 'Saving…' : 'Check answer') + '</button>' : '') + '</div>' +
+        (!attempted && q.grading.mode === 'self' ? '<div class="tg-answer-actions"><button class="btn btn--soft btn--sm" type="button" data-action="self-prompt">Show solution & self-assess</button></div>' : '');
+    }
+    if (q.options.length) {
+      let html = '<div class="options">' + q.options.map(option => optionHTML(q, option)).join('') + '</div>';
+      if (!attempted && q.grading.mode === 'server') {
+        html += '<div class="tg-answer-actions"><button class="btn btn--primary btn--sm" type="button" data-action="submit"' +
+          (q.submitting ? ' disabled' : '') + '>' + (q.submitting ? 'Saving…' : (q.type === 'mcqm' ? 'Check selected answers' : 'Check answer')) + '</button>' +
+          (q.type === 'mcqm' ? '<span class="small muted">Select all correct options.</span>' : '') + '</div>';
+      } else if (!attempted && q.grading.mode === 'self') {
+        html += '<div class="tg-answer-actions"><button class="btn btn--soft btn--sm" type="button" data-action="self-prompt">Show solution & self-assess</button></div>';
+      }
+      return html;
+    }
+    if (!attempted) {
+      return '<div class="tg-self-note">' + icon('info', 17) + '<span>This question has no reliable machine-readable key. Open the solution, then assess your answer honestly.</span></div>' +
+        '<div class="tg-answer-actions"><button class="btn btn--soft btn--sm" type="button" data-action="self-prompt">Show solution & self-assess</button></div>';
+    }
+      return '<div class="tg-self-note">' + icon('info', 17) + '<span>Self-assessed attempt saved. It earns 0 XP and is not a server-verified grade.</span></div>';
+  }
+
+  function resultHTML(q: NormalizedQuestion): string {
+    const attempt = q.attempt;
+    if (!attempt) return '';
+    const self = attempt.gradingMode === 'self' || attempt.gradeable === false;
+    const cls = self ? 'tg-result--self' : attempt.correct ? 'tg-result--correct' : 'tg-result--wrong';
+    const label = self ? 'Self-assessed · ' + (attempt.correct ? 'you marked it right' : 'you marked it wrong')
+      : attempt.correct ? 'Correct answer' : 'Not quite — review the solution';
+    return '<div class="tg-result ' + cls + '">' + icon(self ? 'info' : attempt.correct ? 'check' : 'x', 17) +
+      '<span>' + escapeHTML(label) + '</span>' + (Number(attempt.xpAwarded || 0) > 0
+        ? '<small>+' + Number(attempt.xpAwarded) + ' XP</small>' : '') + '</div>';
   }
 
   function cardHTML(q: NormalizedQuestion): string {
-    return '<div class="q-card mb-16" data-uid="' + escapeHTML(q.uid) + '" style="margin-bottom:16px">' +
+    const attempted = !!q.attempt;
+    const showSolution = q.revealed;
+    const yourLabels = q.selected.length ? q.selected : (q.integerValue ? [q.integerValue] : []);
+    return '<article class="q-card" data-uid="' + escapeHTML(q.uid) + '">' +
       questionHeadHTML(q, { yearBadge: true }) +
-      '<div class="opt-zone">' + optionsStaticHTML(q, {}) + '</div>' +
-      '<div class="explain hidden"></div>' +
-      '<div class="mt-16"><button class="btn btn--soft btn--sm qa-toggle" type="button">Show answer</button></div></div>';
+      '<div class="tg-answer-area">' + answerAreaHTML(q) + '</div>' +
+      resultHTML(q) +
+      (q.selfPrompt && !attempted ? '<div class="tg-answer-actions tg-self-verdict"><span class="small muted">Were you right?</span>' +
+        '<button class="btn btn--success btn--sm" type="button" data-action="self-yes">I got it right</button>' +
+        '<button class="btn btn--danger btn--sm" type="button" data-action="self-no">I got it wrong</button></div>' : '') +
+      '<div class="tg-explain' + (showSolution ? '' : ' hidden') + '"><div class="explain-title">' + icon('info', 17) + ' Solution</div>' +
+        explanationHTML(q, yourLabels) + '</div>' +
+      '<div class="tg-card-footer"><span class="tg-save-state' + (attempted ? ' is-saved' : '') + '">' +
+        (attempted ? '✓ Saved to your Telegram profile' : q.submitting ? 'Saving attempt…' : 'Answer to save progress') + '</span>' +
+        '<button class="btn btn--ghost btn--sm" type="button" data-action="toggle-solution">' + (showSolution ? 'Hide solution' : 'Show answer') + '</button></div>' +
+      '</article>';
   }
 
-  function wireCards(scope: any) {
-    scope.querySelectorAll('.qa-toggle').forEach((btn: HTMLElement) => btn.addEventListener('click', () => {
-      const card = btn.closest('.q-card') as HTMLElement;
-      const q = current.get(card.dataset.uid);
-      if (!q) return;
-      const reveal = !card.dataset.revealed;
-      card.dataset.revealed = reveal ? '1' : '';
-      card.querySelector('.opt-zone')!.innerHTML = optionsStaticHTML(q, { reveal });
-      const ex = card.querySelector('.explain') as HTMLElement;
-      if (reveal) {
-        ex.innerHTML = '<div class="explain-title">' + icon('info', 17) + ' Solution</div>' + explanationHTML(q);
-        ex.classList.remove('hidden');
-        renderMath(ex);
-      } else {
-        ex.classList.add('hidden');
-      }
-      btn.textContent = reveal ? 'Hide answer' : 'Show answer';
-    }));
+  function refreshCard(q: NormalizedQuestion) {
+    const old = findCard(q.uid);
+    if (!old) return;
+    old.outerHTML = cardHTML(q);
+    const next = findCard(q.uid);
+    if (next) {
+      wireCard(next, q);
+    }
   }
 
-  /* The range is shown to everyone; the bank total is appended ONLY when the
-     backend sent one (i.e. the caller is ADMIN_ID). */
+  function wireCard(card: HTMLElement, q: NormalizedQuestion) {
+    card.querySelectorAll('[data-option]').forEach((btn: HTMLElement) => {
+      btn.addEventListener('click', () => {
+        if (q.attempt || q.submitting) return;
+        const label = btn.dataset.option || '';
+        if (q.type === 'mcqm') {
+          const at = q.selected.indexOf(label);
+          if (at >= 0) q.selected.splice(at, 1); else q.selected.push(label);
+        } else q.selected = [label];
+        card.querySelectorAll('[data-option]').forEach((other: HTMLElement) => {
+          const on = q.selected.indexOf(other.dataset.option || '') >= 0;
+          other.classList.toggle('is-selected', on);
+          other.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+      });
+    });
+    const integer = card.querySelector('[data-integer-input]') as HTMLInputElement | null;
+    if (integer) integer.addEventListener('input', () => { q.integerValue = integer.value; });
+    const submit = card.querySelector('[data-action="submit"]');
+    if (submit) submit.addEventListener('click', () => submitAnswer(q));
+    const prompt = card.querySelector('[data-action="self-prompt"]');
+    if (prompt) prompt.addEventListener('click', () => {
+      q.selfPrompt = true;
+      q.revealed = true;
+      refreshCard(q);
+    });
+    const yes = card.querySelector('[data-action="self-yes"]');
+    if (yes) yes.addEventListener('click', () => submitAnswer(q, true));
+    const no = card.querySelector('[data-action="self-no"]');
+    if (no) no.addEventListener('click', () => submitAnswer(q, false));
+    const toggle = card.querySelector('[data-action="toggle-solution"]');
+    if (toggle) toggle.addEventListener('click', () => {
+      q.revealed = !q.revealed;
+      refreshCard(q);
+    });
+  }
+
+  function renderList() {
+    const list = $('#tg-list');
+    if (!pageQuestions.length) {
+      list.innerHTML = emptyState('search', 'No questions here yet', 'Pick another exam or clear the filter. New questions appear after the Turso bank is loaded.');
+      return;
+    }
+    list.innerHTML = pageQuestions.map(cardHTML).join('');
+    pageQuestions.forEach(q => {
+      const card = findCard(q.uid);
+      if (card) wireCard(card, q);
+    });
+  }
+
+  function applySavedAttempt(q: NormalizedQuestion, attempt: SavedAttempt) {
+    q.attempt = attempt;
+    q.correctLabels = attempt.correctLabels || q.correctLabels;
+    q.answerInferred = !!attempt.answerInferred;
+    if (attempt.answerText != null) q.answerText = attempt.answerText;
+    q.hasAnswer = q.correctLabels.length > 0 || !!q.answerText || attempt.gradeable !== false;
+    q.revealed = true;
+    q.selfPrompt = false;
+    const answer = attempt.answer || {};
+    if (answer.type === 'choice' && Array.isArray(answer.values)) q.selected = answer.values.map(String);
+    if (answer.type === 'integer') q.integerValue = String(answer.value == null ? '' : answer.value);
+    if (answer.type === 'self' && answer.response) {
+      if (answer.response.type === 'choice' && Array.isArray(answer.response.values)) q.selected = answer.response.values.map(String);
+      if (answer.response.type === 'integer') q.integerValue = String(answer.response.value == null ? '' : answer.response.value);
+    }
+  }
+
+  async function submitAnswer(q: NormalizedQuestion, selfCorrect?: boolean) {
+    if (q.attempt || q.submitting) return;
+    let answer: any;
+    if (typeof selfCorrect === 'boolean') {
+      answer = { type: 'self', selfCorrect, response: responseFor(q) };
+    } else if (q.grading.mode === 'server' && q.grading.answerType === 'integer') {
+      const value = q.integerValue.trim();
+      if (!value) { toast('Type your answer first.', 'info'); return; }
+      answer = { type: 'integer', value };
+    } else if (q.grading.mode === 'server') {
+      if (!q.selected.length) { toast('Select an answer first.', 'info'); return; }
+      answer = { type: 'choice', values: q.selected.slice() };
+    } else {
+      q.selfPrompt = true;
+      q.revealed = true;
+      refreshCard(q);
+      return;
+    }
+    q.submitting = true;
+    q.attemptId = q.attemptId || randomId();
+    refreshCard(q);
+    try {
+      const res = await callEndpoint('recordAttempt', {
+        attemptId: q.attemptId,
+        questionUid: q.uid,
+        mode: 'practice',
+        answer
+      });
+      const saved: SavedAttempt = Object.assign({}, res.attempt, {
+        answer,
+        correctLabels: Array.isArray(res.correctLabels) ? res.correctLabels : q.correctLabels,
+        answerInferred: !!res.answerInferred,
+        answerText: res.answerText != null ? res.answerText : q.answerText,
+        gradeable: !!res.gradeable
+      });
+      applySavedAttempt(q, saved);
+      applyProfilePayload(res);
+      toast(res.duplicate ? 'Attempt was already saved.'
+        : Number(res.attempt.xpAwarded || 0) > 0 ? 'Attempt saved · +' + Number(res.attempt.xpAwarded) + ' XP'
+        : 'Attempt saved.', 'success');
+    } catch (err) {
+      console.warn('Tilexam: could not save attempt:', err);
+      toast(friendlyError(err), 'error');
+    } finally {
+      q.submitting = false;
+      refreshCard(q);
+    }
+  }
+
+  /* ---------- Feed ---------- */
   function renderStatus(res: FeedResponse, shown: number) {
     const from = shown ? (res.page - 1) * (res.limit || PAGE_SIZE) + 1 : 0;
     const to = from ? from + shown - 1 : 0;
-    let html = icon('list', 15) + ' Showing <b>' + from + '\u2013' + to + '</b>';
+    let html = icon('list', 15) + ' Showing <b>' + from + '–' + to + '</b>';
     if (res.total != null) html += ' of <b>' + Number(res.total).toLocaleString() + '</b>';
     html += ' ' + escapeHTML(res.exam) + (state.subject ? ' / ' + escapeHTML(state.subject) : '') + ' questions';
     $('#tg-status').innerHTML = '<span class="results-count">' + html + '</span>';
   }
 
-  /* Windowed page numbers: 1 ... p-1 p p+1 ... last (admin only). */
   function pageButtons(page: number, total: number): string {
     const nums = new Set([1, total, page - 1, page, page + 1]);
     const ordered = Array.from(nums).filter(n => n >= 1 && n <= total).sort((a, b) => a - b);
     let html = '', last = 0;
     ordered.forEach(n => {
-      if (last && n - last > 1) html += '<span class="page-ellipsis">\u2026</span>';
+      if (last && n - last > 1) html += '<span class="page-ellipsis">…</span>';
       html += '<button class="page-btn' + (n === page ? ' current' : '') + '" data-page-jump="' + n + '"' +
         (n === page ? ' aria-current="page"' : '') + '>' + n + '</button>';
       last = n;
@@ -255,25 +514,12 @@
 
   function renderPager() {
     const pager = $('#tg-pager');
-    if (!state.page) { pager.innerHTML = ''; return; }
-    let html = '';
-    if (state.pages > 1) {
-      // Admin: full windowed pagination like pyq.
-      html += '<div class="pagination">' +
-        '<button class="page-btn" id="tgp-prev"' + (state.page <= 1 ? ' disabled' : '') + ' aria-label="Previous page">&larr;</button>' +
-        pageButtons(state.page, state.pages) +
-        '<button class="page-btn" id="tgp-next"' + (state.page >= state.pages ? ' disabled' : '') + ' aria-label="Next page">&rarr;</button></div>';
-    } else {
-      // Counts hidden: plain Prev/Next; Next lights only while hasMore.
-      html += '<div class="pagination">' +
-        '<button class="page-btn" id="tgp-prev"' + (state.page <= 1 ? ' disabled' : '') + ' aria-label="Previous page">&larr;</button>' +
-        '<button class="page-btn" id="tgp-next"' + (state.hasMore === false ? ' disabled' : '') + ' aria-label="Next page">&rarr;</button></div>';
-    }
-    html += '<div class="page-info center">Page ' + state.page +
-      (state.pages ? ' of ' + state.pages : '') +
-      ' \u00b7 8 per page' +
-      (state.total ? ' \u00b7 ' + Number(state.total).toLocaleString() + ' questions' : '') +
-      '</div>';
+    let html = '<div class="pagination">' +
+      '<button class="page-btn" id="tgp-prev"' + (state.page <= 1 ? ' disabled' : '') + ' aria-label="Previous page">←</button>';
+    if (state.pages > 1) html += pageButtons(state.page, state.pages);
+    html += '<button class="page-btn" id="tgp-next"' + ((state.pages ? state.page >= state.pages : state.hasMore === false) ? ' disabled' : '') + ' aria-label="Next page">→</button></div>' +
+      '<div class="page-info center">Page ' + state.page + (state.pages ? ' of ' + state.pages : '') + ' · 8 per page' +
+      (state.total ? ' · ' + Number(state.total).toLocaleString() + ' questions' : '') + '</div>';
     pager.innerHTML = html;
     const prev = $('#tgp-prev'), next = $('#tgp-next');
     if (prev) prev.addEventListener('click', () => { if (state.page > 1) { state.page--; loadPage(); } });
@@ -288,110 +534,276 @@
 
   function friendlyError(err: any): string {
     const t = err && err.type;
-    if (t === 'UNAUTHORIZED') return 'Telegram rejected the call. Open this page through the bot - send /practice in the chat or use the bot\'s Mini App menu button.';
-    if (t === 'DB_NOT_CONFIGURED') return 'The bot backend has no Turso credentials yet. Fill backend/telegram/tgcloud/lib/turso-config.js locally and run npx tgcloud push (docs/telegram.md, step 3).';
+    if (t === 'UNAUTHORIZED') return 'Telegram rejected the call. Open this Mini App through the bot.';
+    if (t === 'IDENTITY_NOT_CONFIGURED') return 'Profiles are not configured on the bot backend yet. Ask the bot administrator to complete the Serverless setup.';
+    if (t === 'DB_NOT_CONFIGURED') return 'The question database is not configured on the bot backend yet.';
     if (t === 'NO_BRIDGE') return err.message;
-    return (err && err.message) || 'Unknown error - check the backend with npx tgcloud status.';
+    return (err && err.message) || 'Something went wrong. Please try again.';
   }
 
-  /* ---------- data flow ---------- */
+  async function loadAttempts(qs: NormalizedQuestion[], sequence: number) {
+    if (!qs.length) return;
+    try {
+      const res = await callEndpoint('getAttempts', { questionUids: qs.map(q => q.uid) });
+      if (sequence !== feedSequence) return;
+      let changed = false;
+      (res.attempts || []).forEach((attempt: SavedAttempt) => {
+        const q = current.get(attempt.questionUid || '');
+        // Do not overwrite a newer submission made while restoration was in flight.
+        if (q && !q.attempt) { applySavedAttempt(q, attempt); changed = true; }
+      });
+      if (changed) renderList();
+    } catch (e) {
+      // Restoration is an enhancement; the feed and new submissions still work.
+      console.warn('Tilexam: saved attempts could not be restored:', e);
+    }
+  }
+
   async function loadPage() {
-    const list = $('#tg-list');
     if (state.loading) return;
     state.loading = true;
-    list.innerHTML = '<div class="center muted" style="padding:40px">' + icon('refresh', 18) + ' Loading questions\u2026</div>';
+    const sequence = ++feedSequence;
+    const list = $('#tg-list');
+    list.innerHTML = '<div class="tg-loading-card"><span class="tg-spinner"></span><p>Loading questions…</p></div>';
     try {
       const res: FeedResponse = await callEndpoint('getQuestions', {
-        exam: state.exam, page: state.page, limit: PAGE_SIZE, subject: state.subject || ''
+        exam: state.exam, page: state.page, subject: state.subject || ''
       });
+      if (sequence !== feedSequence) return;
+      // UI.mrender() typesets question text while building the HTML. Wait for
+      // the self-hosted math renderer, never for Bank.ready or question shards.
+      if (window.MX && MX.Math && MX.Math.ready) await MX.Math.ready;
+      if (sequence !== feedSequence) return;
       state.page = res.page || 1;
-      state.pages = res.pages || 0;      // stays 0 (hidden) for non-admins
-      state.total = res.total || 0;      // stays 0 (hidden) for non-admins
+      state.pages = res.pages || 0;
+      state.total = res.total || 0;
       state.hasMore = res.hasMore !== false;
       current.clear();
-      const qs = (res.questions || []).map(normalizeRow);
-      qs.forEach(q => current.set(q.uid, q));
-      renderStatus(res, qs.length);
-      if (!qs.length) {
-        list.innerHTML = emptyState('search', 'No questions here yet',
-          'Load the corpus into Turso (docs/turso.md, section 2), then pick another exam or clear filters.');
-      } else {
-        list.innerHTML = qs.map(cardHTML).join('');
-        wireCards(list);
-        renderMath(list);
-      }
+      pageQuestions = (res.questions || []).map(normalizeRow);
+      pageQuestions.forEach(q => current.set(q.uid, q));
+      renderStatus(res, pageQuestions.length);
+      renderList();
       renderPager();
+      await loadAttempts(pageQuestions, sequence);
     } catch (err) {
+      if (sequence !== feedSequence) return;
       console.warn('Tilexam tg-app:', err);
-      list.innerHTML = emptyState('info', 'Could not load questions', friendlyError(err));
+      pageQuestions = [];
+      current.clear();
+      list.innerHTML = emptyState('info', 'Could not load questions', escapeHTML(friendlyError(err)));
       renderPager();
     } finally {
-      state.loading = false;
+      if (sequence === feedSequence) state.loading = false;
     }
   }
 
   async function refreshMeta() {
     try {
-      const res: FeedMetaResponse = await callEndpoint('getMeta', {});
-      const exams = res.exams || {};    // {} unless the caller is the admin
+      const res = await callEndpoint('getMeta', {});
+      const exams = res.exams || {};
       $('#tg-tabs').querySelectorAll('[data-exam]').forEach((btn: HTMLElement) => {
         const n = exams[btn.dataset.exam];
-        if (n != null) btn.textContent = btn.dataset.exam + ' \u00b7 ' + Number(n).toLocaleString();
+        btn.textContent = btn.dataset.exam + (n != null ? ' · ' + Number(n).toLocaleString() : '');
       });
-    } catch (e) { /* badges are cosmetic (and admin-only) */ }
+    } catch (e) { /* badges are cosmetic and admin-only */ }
   }
 
-  /* ---------- tabs ---------- */
+  /* ---------- Profile ---------- */
+  function formatDate(seconds: number): string {
+    if (!seconds) return 'Today';
+    try { return new Date(Number(seconds) * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }); }
+    catch (e) { return 'Recently'; }
+  }
+
+  function initials(name: string): string {
+    const parts = String(name || 'T').trim().split(/\s+/).filter(Boolean);
+    return (parts.slice(0, 2).map(part => part.charAt(0)).join('') || 'T').toUpperCase();
+  }
+
+  function recentLabel(attempt: SavedAttempt): string {
+    const q = current.get(attempt.questionUid || '');
+    if (q) return q.paperTitle + (q.number ? ' · Q' + q.number : '');
+    const parts = String(attempt.questionUid || '').split('/').filter(Boolean);
+    if (parts.length >= 2) return parts[parts.length - 2] + ' · ' + parts[parts.length - 1];
+    return 'Saved practice question';
+  }
+
+  function renderProfile() {
+    const root = $('#tg-profile-content');
+    if (!root) return;
+    if (!state.profile) {
+      root.innerHTML = state.profileError
+        ? '<div class="tg-profile-error">' + escapeHTML(state.profileError) + '<div class="tg-answer-actions"><button class="btn btn--soft btn--sm" id="tg-profile-retry" type="button">Try again</button></div></div>'
+        : '<div class="tg-loading-card"><span class="tg-spinner"></span><p>Loading your Telegram profile…</p></div>';
+      const retry = $('#tg-profile-retry');
+      if (retry) retry.addEventListener('click', () => loadProfile());
+      return;
+    }
+    const p = state.profile;
+    const pr = state.progress || {
+      attempts: 0, correct: 0, accuracy: 0, xp: 0, xpPerCorrectAnswer: 10, level: 1,
+      currentStreak: 0, longestStreak: 0, levelFloorXp: 0, nextLevelXp: 100,
+      xpIntoLevel: 0, xpForNextLevel: 100, levelProgress: 0
+    } as Progress;
+    const username = p.username ? '@' + p.username : 'No Telegram username set';
+    const member = p.memberNumberStatus === 'approved' && p.memberNumber
+      ? 'Member No. <strong>' + escapeHTML(String(p.memberNumber)) + '</strong>'
+      : 'Member number <strong>Not assigned</strong>';
+    const recent = (state.recent || []).map(attempt => {
+      const self = attempt.gradingMode === 'self' || attempt.gradeable === false;
+      const cls = self ? 'tg-recent-icon--self' : attempt.correct ? 'tg-recent-icon--ok' : 'tg-recent-icon--bad';
+      const status = self ? 'Self-assessed' : attempt.correct ? 'Correct' : 'Reviewed';
+      return '<div class="tg-recent-item"><span class="tg-recent-icon ' + cls + '">' + icon(self ? 'info' : attempt.correct ? 'check' : 'x', 15) + '</span>' +
+        '<div class="tg-recent-copy"><strong>' + escapeHTML(recentLabel(attempt)) + '</strong><small>' + escapeHTML(status + ' · ' + (attempt.mode || 'practice') + (attempt.createdAt ? ' · ' + formatDate(attempt.createdAt) : '')) + '</small></div>' +
+        (Number(attempt.xpAwarded || 0) > 0 ? '<span class="tg-recent-xp">+' + Number(attempt.xpAwarded) + ' XP</span>' : '') + '</div>';
+    }).join('');
+    root.innerHTML =
+      '<section class="tg-profile-hero"><div class="tg-profile-identity"><div class="tg-avatar">' + escapeHTML(initials(p.displayName)) + '</div>' +
+      '<div class="tg-profile-name"><h2>' + escapeHTML(p.displayName) + '</h2><p>' + escapeHTML(username) + '</p></div></div>' +
+      '<div class="tg-profile-badges"><span class="tg-profile-badge">Level ' + Number(pr.level) + '</span>' +
+      '<span class="tg-profile-badge">' + Number(pr.xp).toLocaleString() + ' XP</span></div>' +
+      '<div class="tg-profile-meta"><span>Account ID <strong>#' + Number(p.accountId) + '</strong></span><span>' + member + '</span><span>Joined <strong>' + escapeHTML(formatDate(p.createdAt)) + '</strong></span></div></section>' +
+      '<div class="tg-stat-grid">' +
+      '<div class="tg-stat"><span class="tg-stat-icon">' + icon('list', 19) + '</span><strong class="tg-stat-value">' + Number(pr.attempts).toLocaleString() + '</strong><span class="tg-stat-label">Attempts</span></div>' +
+      '<div class="tg-stat"><span class="tg-stat-icon">' + icon('target', 19) + '</span><strong class="tg-stat-value">' + Number(pr.accuracy) + '%</strong><span class="tg-stat-label">Accuracy</span></div>' +
+      '<div class="tg-stat"><span class="tg-stat-icon">' + icon('check', 19) + '</span><strong class="tg-stat-value">' + Number(pr.correct).toLocaleString() + '</strong><span class="tg-stat-label">Correct</span></div>' +
+      '<div class="tg-stat"><span class="tg-stat-icon">' + icon('fire', 19) + '</span><strong class="tg-stat-value">' + Number(pr.currentStreak) + 'd</strong><span class="tg-stat-label">Day streak</span></div></div>' +
+      '<section class="tg-progress-card"><div class="tg-progress-card-head"><div><h3>Level ' + Number(pr.level) + ' · ' + Number(pr.xp).toLocaleString() + ' XP</h3><p>Correct machine-graded answers earn ' + Number(pr.xpPerCorrectAnswer || 10) + ' XP. Incorrect and self-assessed attempts earn 0 XP.</p></div><span class="tg-progress-number">' + Number(pr.levelProgress) + '%</span></div>' +
+      '<div class="tg-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Number(pr.levelProgress) + '"><i style="width:' + Number(pr.levelProgress) + '%"></i></div>' +
+      '<div class="tg-progress-foot"><span>' + Number(pr.xpIntoLevel).toLocaleString() + ' / ' + Number(pr.nextLevelXp - pr.levelFloorXp).toLocaleString() + ' XP this level</span><span>' + Number(pr.xpForNextLevel).toLocaleString() + ' XP to level ' + (Number(pr.level) + 1) + '</span></div></section>' +
+      '<section class="tg-recent-card"><h3>Recent attempts</h3><p>Your latest saved activity, restored from the server.</p><div class="tg-recent-list">' +
+      (recent || '<div class="tg-empty-recent">No attempts yet. Solve your first question and it will appear here.</div>') + '</div></section>';
+  }
+
+  function applyProfilePayload(payload: ProfilePayload) {
+    if (!payload || !payload.profile || !payload.progress) return;
+    // A slow profile response must not paint over a newer attempt response.
+    if (state.progress && (payload.progress.attempts < state.progress.attempts ||
+      payload.progress.xp < state.progress.xp)) return;
+    state.profile = payload.profile;
+    state.progress = payload.progress;
+    state.recent = payload.recentAttempts || state.recent;
+    state.profileError = '';
+    const displayName = payload.profile.displayName || 'Telegram learner';
+    const name = $('#tg-user-name');
+    if (name) name.textContent = displayName;
+    const chip = $('#tg-user-chip');
+    if (chip) chip.setAttribute('aria-label', 'Open profile for ' + displayName);
+    renderProfile();
+    if (payload.profile.isAdmin && !state.adminLoaded && !state.adminLoading) loadAdminOverview();
+  }
+
+  async function loadProfile() {
+    const sequence = ++profileSequence;
+    state.profileError = '';
+    try {
+      const res: ProfilePayload = await callEndpoint('getProfile', {});
+      if (sequence !== profileSequence) return;
+      applyProfilePayload(res);
+    } catch (err) {
+      if (sequence !== profileSequence) return;
+      state.profileError = friendlyError(err);
+      renderProfile();
+    }
+  }
+
+  async function loadAdminOverview() {
+    if (!state.profile || !state.profile.isAdmin || state.adminLoading || state.adminLoaded) return;
+    state.adminLoading = true;
+    const root = $('#tg-admin-overview');
+    try {
+      const res = await callEndpoint('getAdminOverview', {});
+      state.adminLoaded = true;
+      const exams = Object.keys(res.exams || {}).map(exam => '<span>' + escapeHTML(exam) + ': ' + Number(res.exams[exam]).toLocaleString() + '</span>').join('');
+      const users = (res.recentUsers || []).map((user: any) => '<div class="tg-admin-user"><span><strong>' + escapeHTML(user.displayName) + '</strong> · #' + Number(user.accountId) + '</span><span>Lv ' + Number(user.level) + ' · ' + Number(user.xp).toLocaleString() + ' XP</span></div>').join('');
+      root.innerHTML = '<h3>Top-admin overview</h3><p>Read-only totals from the verified admin endpoint. Role delegation is not enabled yet.</p>' +
+        '<div class="tg-admin-totals"><span>' + Number(res.totals.users).toLocaleString() + ' profiles</span><span>' + Number(res.totals.attempts).toLocaleString() + ' attempts</span>' + exams + '</div>' +
+        (users || '<p class="muted">No profiles yet.</p>');
+      root.classList.remove('hidden');
+    } catch (e) {
+      root.innerHTML = '<p class="muted">Admin overview is unavailable right now.</p>';
+      root.classList.remove('hidden');
+    } finally { state.adminLoading = false; }
+  }
+
+  /* ---------- Navigation and boot ---------- */
+  function setView(view: string) {
+    state.view = view === 'profile' ? 'profile' : 'practice';
+    const profile = state.view === 'profile';
+    $('#tg-practice-view').classList.toggle('hidden', profile);
+    $('#tg-profile-view').classList.toggle('hidden', !profile);
+    document.querySelectorAll('[data-view]').forEach((btn: HTMLElement) => {
+      const active = btn.dataset.view === state.view;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-current', active ? 'page' : 'false');
+    });
+    if (profile) {
+      renderProfile();
+      if (state.profile && state.profile.isAdmin) loadAdminOverview();
+    }
+    try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { window.scrollTo(0, 0); }
+  }
+
+  function wireNavigation() {
+    document.querySelectorAll('[data-view]').forEach((btn: HTMLElement) => btn.addEventListener('click', () => setView(btn.dataset.view || 'practice')));
+    const chip = $('#tg-user-chip');
+    if (chip) chip.addEventListener('click', () => setView('profile'));
+    const refresh = $('#tg-refresh');
+    if (refresh) refresh.addEventListener('click', () => {
+      loadProfile();
+      refreshMeta();
+      loadPage();
+    });
+  }
+
   function syncTabs() {
-    $('#tg-tabs').querySelectorAll('[data-exam]').forEach((btn: HTMLElement) =>
-      btn.classList.toggle('btn--primary', btn.dataset.exam === state.exam));
+    $('#tg-tabs').querySelectorAll('[data-exam]').forEach((btn: HTMLElement) => {
+      const active = btn.dataset.exam === state.exam;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
   }
 
   function wireTabs() {
     $('#tg-tabs').querySelectorAll('[data-exam]').forEach((btn: HTMLElement) => btn.addEventListener('click', () => {
       if (state.exam === btn.dataset.exam) return;
-      state.exam = btn.dataset.exam;
+      state.exam = btn.dataset.exam || EXAMS[0];
       state.page = 1;
       syncTabs();
       loadPage();
     }));
   }
 
-  /* ---------- boot ---------- */
   function lockView() {
     $('#tg-app').classList.add('hidden');
+    $('#tg-bottom-nav').classList.add('hidden');
     const lock = $('#tg-lock');
     lock.classList.remove('hidden');
-    lock.innerHTML =
-      '<h3>' + icon('info', 20) + ' Telegram only</h3>' +
-      '<p>This page serves the question bank exclusively to Telegram users: the backend endpoints only answer calls that carry Telegram\'s signed initData, and the platform rejects everyone else before our code runs.</p>' +
-      '<p>Open it from the bot: send <b>/practice</b> to the bot, or tap its Mini App menu button - Telegram launches this page with your identity attached.</p>';
+    lock.innerHTML = '<h3>' + icon('info', 20) + ' Telegram only</h3>' +
+      '<p>This Mini App uses Telegram\'s signed initData for every request. Open it from the bot with <b>/practice</b> or the bot menu button.</p>' +
+      '<p>Your profile and progress are created automatically on your first verified visit.</p>';
   }
 
   async function init() {
     if (booted) return;
     booted = true;
-    if (typeof $ !== 'function' || !MX.UI || !MX.Bank) return; // scripts missing - nothing to do
-
+    if (typeof $ !== 'function' || !MX.UI) return;
     if (tg) {
       try { tg.ready(); tg.expand(); } catch (e) { /* older clients */ }
       try {
-        if (tg.colorScheme === 'dark' && !localStorage.getItem('mx_theme')) {
-          document.documentElement.setAttribute('data-theme', 'dark');
-        }
-      } catch (e) { /* storage unavailable */ }
+        if (typeof tg.setHeaderColor === 'function') tg.setHeaderColor('#0F5257');
+        if (typeof tg.setBackgroundColor === 'function') tg.setBackgroundColor('#f5f8f7');
+        if (tg.colorScheme === 'dark' && !localStorage.getItem('mx_theme')) document.documentElement.setAttribute('data-theme', 'dark');
+      } catch (e) { /* storage/theme is optional */ }
     }
-
     if (!initData) { lockView(); return; }
-
     $('#tg-app').classList.remove('hidden');
-    if (tgUser && (tgUser.first_name || tgUser.username)) {
-      $('#tg-user-chip').textContent = tgUser.first_name || tgUser.username;
-    }
-
+    $('#tg-bottom-nav').classList.remove('hidden');
+    wireNavigation();
     wireTabs();
     syncTabs();
-    try { await MX.Bank.ready; } catch (e) { /* chapter names fall back to prettified slugs */ }
+    setView('practice');
+    await loadProfile();
     refreshMeta();
     loadPage();
   }

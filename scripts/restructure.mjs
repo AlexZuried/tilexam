@@ -240,7 +240,7 @@ function main() {
   console.log('       Build command:  npx -y esbuild frontend/src/*.ts --outdir=frontend/dist');
   console.log('       Deploy command: npx wrangler pages deploy   (unchanged)');
   console.log('  2. Update .github/workflows paths (docs/DEPLOYMENT.md, "Post-restructure workflow updates").');
-  console.log('  3. Fill backend/telegram/tgcloud/lib/turso-config.js locally (Turso + ADMIN_ID), then:');
+  console.log('  3. Fill backend/telegram/tgcloud/lib/turso-config.js locally (Turso + ADMIN_ID + ACCOUNT_ID_SECRET), then:');
   console.log('       npm run tg:push && npm run tg:migrate');
 }
 

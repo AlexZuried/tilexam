@@ -1,392 +1,346 @@
-# Telegram — deploying Tilexam as a Mini App
+# Telegram Mini App + Serverless backend
 
-Step-by-step guide to running Tilexam inside Telegram: the Mini App shell, the
-bot's backend on **Telegram serverless** (announced Dec 8, 2026), and the
-**Turso** database that backend fetches from. Nothing here needs an
-always-on server.
+Tilexam keeps hosting and data responsibilities separate:
 
-Companion docs: `docs/turso.md` (create + load the database),
-`docs/DEPLOYMENT.md` (web plane on Cloudflare Pages). The bot code lives in
-`backend/telegram/`.
+- **Cloudflare Pages** serves the static frontend, including `tg.html` and the
+  compiled `frontend/dist/tg-app.js`.
+- **Telegram Serverless** verifies Mini App calls and runs the endpoints in
+  `backend/telegram/tgcloud/endpoints/`.
+- **Turso** remains the question bank.  Questions are read through the Telegram
+  backend; the browser never receives Turso credentials.
+- **Telegram Serverless built-in SQLite** (`sdk/db`) is the canonical store for
+  Telegram profiles, attempts, XP/levels, and streaks.
 
-```
-                    ┌─────────────────────────────────────────────┐
-                    │                 TELEGRAM PLANE              │
-   Telegram user ──►│  Mini App (tg.html on the Pages domain)     │
-                    │        │  Serverless.call (initData-signed) │
-                    │        ▼                                    │
-                    │  Telegram Serverless (V8 isolates)          │
-                    │   - auth: platform-verified initData        │
-                    │   - reads: 8-question feed (getQuestions)   │
-                    │   - writes: attempts / bookmarks / results  │
-                    │   - tasks: daily reminder, streak nudge     │
-                    └───────────────┬─────────────────────────────┘
-                                    │ fetch POST /v2/pipeline
-┌──────────────────────┐            ▼
-│  WEB PLANE           │     ┌────────────────┐
-│ Cloudflare Pages     │     │     TURSO      │◄── small web backend
-│ (frontend/ only)     │────►│ single source  │    (same endpoint
-│ wrangler.toml ready  │     │    of truth    │     contract, later)
-└──────────────────────┘     └────────────────┘
-        │                          ▲
-        └── question CONTENT:      │ bank tables (papers, questions)
-            frontend/data/banks/   │ user tables (users, attempts,
-            *.json — static shards │ bookmarks, results, streak_days)
-            first, Turso fallback
+The regular website and its browser-local demo authentication are separate from
+this verified Telegram identity flow.
+
+## Architecture
+
+```text
+Telegram user
+  │ open bot menu / /practice
+  ▼
+tg.html on Cloudflare Pages
+  │ Telegram.WebApp.Serverless.call (signed initData attached by Telegram)
+  ▼
+Telegram Serverless endpoint
+  ├─ ctx.initData.user (platform-verified identity)
+  ├─ sdk/db SQLite ── telegram_profiles / telegram_attempts
+  └─ SDK fetch ────── Turso papers / questions (question content only)
 ```
 
-What runs where:
+`ctx.initData.user` is the identity source.  Do not substitute `chat.id`, a
+browser-supplied user ID, `initDataUnsafe`, or a public account ID for it.
+Telegram rejects invalid init data before endpoint code runs; the explicit
+`requireTelegramUser()` guard remains as defense in depth.
 
-| Data | Lives on | Served by |
-| --- | --- | --- |
-| Question corpus | Shards on Pages (`frontend/data/banks/`) + bank tables in Turso | Web pages read shards directly (static only — no DB token in any browser); **tg.html fetches 8 per page through `getQuestions`** — the one backend-proxied content path, Telegram-gated |
-| Users (user_id + username) | Turso `users` | Serverless (upserted on every feed fetch — the auto-verify flow) and later the web backend |
-| Attempts, bookmarks, results, streak days | Turso (write-mostly, small rows) | Serverless endpoints |
-| Bot-local counters (per-chat usage, spam dampers) | Telegram's built-in `schema.js` SQLite | sdk/db |
-| **Question counts** | everywhere | **Admin only** — gated on `ADMIN_ID` (§3); every other user gets the questions without any counts |
-
-## Step 1 — BotFather: enable Serverless, get the CLI token
+## 1. BotFather and CLI setup
 
 1. Open **@BotFather → your bot → Serverless → turn on**.
-2. Copy the **CLI access token** it hands you — `tgcloud` uses it to deploy
-   (form `app<id>:<secret>`; a separate token from the bot's API token).
-3. Note the bot username; the Mini App URL gets attached to it in step 7.
+2. Copy the CLI access token and run, from `backend/telegram/`:
 
-The bot token itself stays on the platform side — it is never embedded in the
-Mini App and never committed. Handlers that need to *send* messages use the
-runtime's own `sdk` (e.g. `api.sendMessage`), not a raw token.
+   ```bash
+   npx tgcloud login
+   ```
 
-The repo pins the CLI as a devDependency (`package.json` → `@tgcloud/cli
-^0.3.0`), so every command below also runs as the npm scripts at the repo root
-(`npm run tg:login` / `tg:push` / `tg:migrate`, which `cd backend/telegram` for
-you).
+3. Set the bot's Mini App/menu-button URL to the confirmed Pages URL
+   `https://maxelit.pages.dev/tg.html`. The same value is committed as
+   `MINI_APP_URL` in `backend/telegram/tgcloud/handlers/message.js`; change both
+   only if the canonical domain changes.
 
-## Step 2 — The backend/telegram/ scaffold (already committed)
+The repository pins `@tgcloud/cli` as a dev dependency.  Root npm scripts run
+the commands from the correct directory: `npm run tg:login`, `tg:status`,
+`tg:diff`, `tg:push`, `tg:migrate`, and `tg:run`.
 
-The backend lives at **`backend/telegram/`** — `tgcloud.jsonc` sits next to the
-platform-mandated `tgcloud/` code folder. No `npm create @tgcloud/bot` needed;
-install the CLI and link your bot:
+Official reference: <https://core.telegram.org/bots/serverless>.  The SDK
+reference bundled with the CLI documents the typed `sdk/db` schema/query API,
+async terminals, upserts, `returning`, raw SQL, and the distinction between
+pushing code and migrating SQLite.
 
-```bash
-cd backend/telegram
-npx tgcloud login    # paste the CLI token from step 1
-```
+## 2. Backend layout
 
-Layout (`handlers/`, `endpoints/`, `tasks/` flat; only `lib/` may nest —
-Dec 8 2026 spec; relative imports must end in `.js` and cannot lead outside
-`tgcloud/`):
-
-```
+```text
 backend/telegram/
-├─ tgcloud.jsonc          # project config (schedules, deploy notes)
+├─ tgcloud.jsonc
+├─ migrations/
+│  └─ 001_text_account_ids_to_integer.sql  # manual TEXT→INTEGER runbook
 └─ tgcloud/
    ├─ endpoints/
-   │  ├─ getQuestions.js   # 8-per-page feed, Telegram-gated, counts admin-only
-   │  └─ getMeta.js        # exam metadata; per-exam counts admin-only
-   ├─ handlers/
-   │  └─ message.js        # /start /practice /help /id /stats
+   │  ├─ getQuestions.js      # eight-question Turso feed
+   │  ├─ getMeta.js           # safe profile summary + admin counts
+   │  ├─ getProfile.js        # first-visit profile creation + progress
+   │  ├─ getAttempts.js       # restore latest attempts for visible questions
+   │  ├─ recordAttempt.js     # server-side grading + idempotent persistence
+   │  └─ getAdminOverview.js  # read-only ADMIN_ID overview
+   ├─ handlers/message.js     # /start /practice /help /id /stats
    ├─ lib/
-   │  ├─ turso.js          # zero-dependency Turso /v2/pipeline client
-   │  ├─ turso-config.js   # credentials + ADMIN_ID — committed EMPTY, filled locally
-   │  └─ users.js          # Telegram user → Turso `users` upsert (user_id + username)
-   ├─ tasks/               # (empty for now — reminders come in phase 2)
-   └─ schema.js            # bot-local SQLite (app_meta key/value table)
+   │  ├─ identity.js          # pure HMAC-SHA256, numeric IDs, XP/level rules
+   │  ├─ answers.js           # shared normalization and server grading
+   │  ├─ users.js             # verified identity + SQLite profile repository
+   │  ├─ turso.js             # zero-dependency Turso HTTP pipeline client
+   │  └─ turso-config.js      # empty committed template; CI renders a temp copy
+   └─ schema.js               # built-in SQLite tables
 ```
 
-Runtime surface is exactly two things: the `sdk` (and its submodules) and
-your own modules in `tgcloud/`. **No npm packages** — outbound HTTP goes
-through the SDK's `fetch`, which is how the backend talks to Turso (§3/§5).
+Runtime imports are limited to `sdk` and project modules.  The identity and
+grading helpers deliberately use plain JavaScript rather than Node's `crypto`
+or npm packages.
 
-## Step 3 — Store the tokens and the admin id in the Telegram server's backend
+## 3. Local configuration and secrets
 
-This is the part that keeps secrets off the client. The runtime has no
-`config.get`-style secret store, so the credentials live in one dedicated
-module: `backend/telegram/tgcloud/lib/turso-config.js` — **committed with
-empty values**, then filled locally and kept out of git:
+`backend/telegram/tgcloud/lib/turso-config.js` is committed with empty values.
+Fill it **locally** before an intentional deployment:
+
+```js
+export const TURSO_DATABASE_URL = 'https://…';
+export const TURSO_AUTH_TOKEN   = '…'; // server-side write token
+export const ADMIN_ID           = '…'; // numeric Telegram user ID
+export const ACCOUNT_ID_SECRET  = '…'; // at least 32 UTF-8 bytes
+```
+
+Generate the universal account-ID key with a cryptographically secure random
+generator, for example `openssl rand -hex 32`.  It is used only on the backend
+to choose non-sequential numeric ID candidates.  Existing IDs are persisted in
+SQLite; the browser receives only the resulting number, never the key or the
+Telegram ID.
+
+Keep real values out of Git.  The existing repository convention is:
 
 ```bash
-# 1. fill the three constants (see docs/turso.md §1):
-#      TURSO_DATABASE_URL  <- turso db show tilexam --http-url
-#      TURSO_AUTH_TOKEN    <- turso db tokens create tilexam   (WRITE token)
-#      ADMIN_ID            <- your numeric Telegram user id (send /id to the bot)
-$EDITOR backend/telegram/tgcloud/lib/turso-config.js
-
-# 2. stop git from ever tracking your local values
 git update-index --skip-worktree backend/telegram/tgcloud/lib/turso-config.js
-
-# 3. deploy — the filled copy goes to Telegram's servers only
-npx tgcloud push
 ```
 
-`ADMIN_ID` gates every question count: the bot's `/stats`, the Mini App exam
-badges and the per-page totals are returned **only** to that Telegram user
-(`isAdmin()` in the same file). Everyone else gets the questions without any
-counts — and the COUNT queries never even run for them.
+When pulling an update to that file, first use `--no-skip-worktree`, review the
+change, and restore the local-only setting afterward.  Do not commit real
+credentials.  This repository does not assume an unverified runtime secret-store
+or Node crypto API; the dedicated server module is the current configuration
+boundary.
 
-Inside the isolate, every Turso call goes through one zero-dependency client
-(`tgcloud/lib/turso.js`, shipped): SDK `fetch` → `POST {url}/v2/pipeline`,
-with `pipeline()`, `query()`, `execBatch()` and the `q()` statement builder —
-the same wire protocol as `scripts/turso/upload.mjs` (importer).
+### GitHub Actions deployment (automatic on `main`)
 
-Why a write token in the backend and nothing in any browser:
+`.github/workflows/telegram-deploy.yml` deploys on **every push to `main`** and
+on manual dispatch of `main`. It has no `pull_request` trigger, and the job
+refuses any other ref. Pushing this feature branch does not deploy Telegram;
+merging the workflow into `main` activates automatic deployment, including the
+merge that introduces it. There is deliberately no manual approval gate after
+selection of this automatic trigger, so `main` must remain reviewed/protected.
 
-| Token | Where | Grants |
-| --- | --- | --- |
-| write | `backend/telegram/tgcloud/lib/turso-config.js` (deployed isolate only) | bank + user tables |
+Configure these Actions secret **names** (never paste their values into chat or
+source):
 
-The web frontend and the Mini App carry no Turso credentials at all — the
-frontend serves static shards, the Mini App calls `Serverless.call`
-endpoints, and `frontend/src/turso-config.ts` stays disabled.
+- `CLI_ACCESS_TOKEN`: the BotFather Serverless CLI token, mapped by the workflow
+  to `TGCLOUD_TOKEN`, which is the CLI's documented CI variable;
+- `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`: the question-bank connection;
+- `ADMIN_ID`: the canonical positive numeric Telegram user ID;
+- `ACCOUNT_ID_SECRET`: the random server-only HMAC key, at least 32 UTF-8 bytes.
 
-The values never appear in the Mini App bundle, in `git`, or in a response
-body. (To pull future repo updates of this file first run:
-`git update-index --no-skip-worktree backend/telegram/tgcloud/lib/turso-config.js`.)
+The job runs the backend regressions, installs exactly `@tgcloud/cli@0.3.0`
+outside the checkout, and rehearses against a loopback mock with fake
+credentials. It then validates the secret names/formats, copies
+`backend/telegram/` to a private runner-temp directory (mode 0700, removed by an
+always-run cleanup step), and renders the four runtime values only into that
+temporary `turso-config.js`. The CLI token
+remains an environment variable and is never rendered into runtime source.
+Telegram modules cannot read `process.env`, so the runtime values necessarily
+exist in the deployed server-only module; they are not written to the Git
+checkout, build artifacts, or browser code. CLI debug logging is disabled, the
+API origin is fixed, and the workflow never runs a content-bearing `diff`.
 
-## Step 4 — Telegram identity: verified by the platform
+Deployment is `tgcloud fetch`, a path-only `tgcloud status`, then
+**`tgcloud push tgcloud`**. The target preserves remote-only modules, static
+hosting, and schedules; the fetched revision provides concurrency protection.
+The workflow never uses `--force` and never runs `tgcloud migrate` or the manual
+SQL runbook. Schema changes remain a separate reviewed operation. Secret
+rotation or an intentional redeploy without a new commit can use manual
+dispatch of `main`.
 
-Endpoints are callable **only** from this bot's Mini App by a Telegram user.
-The platform verifies the Mini App's init data and hands the endpoint a
-trusted `ctx.initData` (`user`, `chat`, `auth_date`, …); a call without valid
-init data is rejected with **401 before your code runs** — there is no public
-API to protect and no login to build. `ctx.initData` has the same shape as
-`Telegram.WebApp.initDataUnsafe` on the client, but here you can trust it.
+`ADMIN_ID` gates question counts and the read-only admin overview.  It is not a
+browser-local admin login and does not delegate officer/sergeant/vice-commander
+roles.  See `ideas.md` for the later approval/RBAC design.
 
-So endpoints do NOT re-implement the HMAC dance — they guard and use:
+## 4. Automatic numeric accounts and privacy
 
-```js
-// backend/telegram/tgcloud/endpoints/getQuestions.js (excerpt — shipped)
-export default async function (input, ctx) {
-  const tgUser = ctx && ctx.initData && ctx.initData.user;  // platform-verified
-  if (!tgUser) throw new EndpointError('Telegram identity missing - open the Mini App from the bot.', { code: 'UNAUTHORIZED' });
-  ...
-}
-```
+On the first verified `getProfile` call, `ensureTelegramProfile()` creates a
+row.  Later visits refresh only mutable Telegram profile fields such as display
+name, exact username (or an empty string when Telegram has no username), and
+chat metadata. XP, role, and member-number status are not accepted from the
+browser.
 
-For reference only — the raw scheme (needed solely if you ever expose a plain
-HTTPS route outside `endpoints/`):
+The approved public automatic account ID is a **six-digit numeric,
+non-sequential** identifier in the range 100000–999999. HMAC-SHA256 chooses
+candidates using the server-only universal secret; the repository checks the
+stored account row and retries with another keyed candidate on a collision. It
+is not an incrementing `1, 2, 3…` sequence. The backend looks up the verified
+user's stored row for every operation. A numeric ID is an identifier, **not an
+authentication token**.
 
-```
-secret   = HMAC_SHA256(key: bot_token,  message: "WebAppData")
-expected = HMAC_SHA256(key: secret,     message: data_check_string)
-```
+The separate `memberNumber` field is reserved for a unique, top-admin-approved
+number such as `121212121`.  It is not automatically assigned and is returned
+only when its stored status is `approved`.  No self-service assignment endpoint
+is shipped; the requested workflow is documented in `ideas.md`.
 
-- compare the `hash` field with `expected` (constant-time compare)
-- reject `auth_date` older than 24 h
-- map `initData.user.id` → `users.tg_id` (`lib/users.js` upserts on first
-  sight — the **auto-verify + store user_id and username** requirement; the
-  first fetch from the Mini App records the user, later fetches refresh the
-  display name and username. Bot-local counters go to `schema.js` SQLite).
+Private columns (`tgId`, `chatId`, and reviewer metadata) are never spread into
+endpoint responses.  `publicProfile()` and
+`adminProfileView()` use explicit allow-lists.  The admin overview is additionally
+guarded by `isAdmin(ctx.initData.user)` on the server.
 
-## Step 5 — Endpoints: Mini App ⇄ serverless ⇄ Turso
+## 5. SQLite schema and migration
 
-Mini Apps invoke `endpoints/` through the Telegram client itself —
-`Telegram.WebApp.Serverless.call(endpoint, payload)` — so there is no public
-HTTPS URL to protect and the call is bound to the user's Telegram session.
+`schema.js` declares:
 
-**Shipped — the Telegram-only question feed:**
+- `telegram_profiles`: private Telegram identity, safe display fields, numeric
+  account ID, reserved member-number fields, XP/level, attempt/correct counters,
+  and streak fields.
+- `telegram_attempts`: one row per submitted attempt, with a random client
+  attempt ID for idempotent retries, the answer JSON, server grading mode,
+  correctness, XP award, mode, and timestamp.
+- `app_meta`: the existing bot-local key/value table.
 
-| Endpoint | Input | Output |
-| --- | --- | --- |
-| `getQuestions` | `{ exam: 'JEE Main' \| 'JEE Advanced' \| 'NEET', page?, subject? }` | `{ ok, exam, subject, page, limit: 8, questions: [...], hasMore }` — plus `{ total, pages }` **only for ADMIN_ID** |
-| `getMeta` | `{}` | `{ ok, user: { name } }` — plus `{ exams: { 'JEE Main': n, ... } }` **only for ADMIN_ID** |
+There are no enforced foreign keys in this SQLite environment.  Endpoints enforce
+the account relationship in application code and use indexes/unique constraints
+where available.  Raw SQL does not perform the typed boolean/JSON conversion that
+table-bound `sdk/db` queries provide; the repository uses table-bound queries for
+those values.
 
-- Page size is **fixed at 8 server-side** — the contract cannot be overridden
-  from the client.
-- **Question counts are admin-only**: for non-admins the `COUNT(*)` query is
-  skipped entirely and `hasMore` is derived by over-fetching one row — the
-  size of the bank is never revealed, and pagination still works.
-- One pipeline round trip per call: user upsert + (admin) count + page
-  `SELECT … LIMIT 8 OFFSET …` with a deterministic `ORDER BY paper_id,
-  CAST(number AS INTEGER), uid` (stable pagination across visits).
-- Every fetch also upserts the Telegram identity into Turso `users`
-  (`u_tg_<id>`, display name and **username** refreshed on conflict).
-- One-time migration for databases created before the username column:
-  `ALTER TABLE users ADD COLUMN username TEXT DEFAULT '';`
-  (Fresh databases created by `scripts/turso/upload.mjs` already include
-  `users` with the `username` column — see `docs/turso.md` §3.)
-
-**Next-phase contract** (user progress — identical shape for the later web
-backend, so the frontend only swaps its base URL when it arrives):
-
-```
-POST /attempts    { attempts: [{uid, exam, subject, chapter, correct, mode, ts}] }  → { saved: n }
-GET  /streak                                                                     → { streak: n, days: [...] }
-GET  /bookmarks                                                                  → { uids: [...] }
-POST /bookmarks/toggle { uid }                                                   → { on: bool }
-POST /results        { testId, title, score, maxScore, durationS, ts }           → { ok: true }
-GET  /summary            (dashboard aggregates)                                  → { totals, bySubject, byChapter, recent: [...] }
-```
-
-Reference implementation shape for those future endpoints (same pattern as
-the shipped `getQuestions.js` — idempotent, one round trip):
-
-```js
-// backend/telegram/tgcloud/endpoints/attempts.js  (planned)
-import { EndpointError } from 'sdk';
-import { pipeline, q } from '../lib/turso.js';
-import { upsertTelegramUserStmt } from '../lib/users.js';
-
-export default async function (input, ctx) {
-  const tgUser = ctx.initData.user;                       // platform-verified
-  const rows = (input.attempts || []).filter(a => a && a.uid);
-  if (!rows.length) return { saved: 0 };
-  await pipeline([
-    upsertTelegramUserStmt(tgUser),
-    ...rows.map(a => q(
-      'INSERT INTO attempts (user_id, uid, exam, subject, chapter, correct, mode, ts) ' +
-      'SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (' +
-      '  SELECT 1 FROM attempts WHERE user_id = ? AND uid = ? AND ts = ? AND mode = ?)',
-      ['u_tg_' + tgUser.id, a.uid, a.exam, a.subject, a.chapter, a.correct ? 1 : 0, a.mode, a.ts,
-       'u_tg_' + tgUser.id, a.uid, a.ts, a.mode])),
-    q('INSERT INTO streak_days (user_id, day) VALUES (?, ?) ' +
-      'ON CONFLICT (user_id, day) DO NOTHING',
-      ['u_tg_' + tgUser.id, new Date().toISOString().slice(0, 10)])
-  ]);
-  return { saved: rows.length };
-}
-```
-
-Reminders are **tasks**, not a ticking server:
-
-```js
-// backend/telegram/tgcloud/tasks/daily-reminder.js  (advisory only - at-most-once, no retries)
-import { api } from 'sdk';
-export default async function (input) {
-  await api.sendMessage({ chat_id: input.chatId, text: input.text });
-}
-```
-
-Recurring (preferred, Dec 8 2026) — declare in `tgcloud.jsonc` and deploy with
-the code:
-
-```jsonc
-"schedules": { "morning-digest": { "task": "daily-reminder",
-              "cron": "0 6 * * *", "input": { "text": "Daily set is live" } } }
-```
-
-One-shot alternative (24 h horizon — re-arm daily from a handler):
-`await tasks.enqueue('daily-reminder', {...}, { delay: 86400 - elapsed })`.
-
-## Step 6 — The Telegram-only question page (tg.html)
-
-`frontend/tg.html` + `frontend/src/tg-app.ts` (shipped) are the Mini App
-front-end for the feed, served as plain static files by the existing Pages
-deployment:
-
-```
-Telegram user → bot menu button / /practice inline button
-  → https://tilexam.pages.dev/tg.html          (static; no rebuild)
-  → Telegram.WebApp.Serverless.call('getQuestions', { exam, page })
-       (client attaches initData; platform verifies before code runs)
-  → endpoint: ctx.initData.user → users upsert → Turso page read
-  → 8 questions rendered with the site's own MX.UI renderers
-```
-
-- **No Turso code on the Mini App page**: `tg.html` loads `utils/data/ui/
-  tg-app` only — no `turso.js`, no `turso-config.js`. The feed comes from the
-  serverless endpoints; nothing database-related ships to the browser.
-- **Outside Telegram** (plain browser visit) `window.Telegram.WebApp.initData`
-  is empty → the page shows its "Telegram only" lock screen and performs zero
-  endpoint calls. There is **no static-shard fallback** on purpose — the gated
-  feed is never exposed to the open web (the shards stay public for the normal
-  web pages).
-- **Counts are admin-only end to end**: the backend omits `total` / `pages` /
-  `exams` for non-admins, and the UI renders plain Prev/Next pagination
-  ("Page X · 8 per page") with no badge counts. Admins see windowed page
-  numbers, totals and per-exam badges.
-- Errors surface in-page: `UNAUTHORIZED` (platform rejected init data),
-  `DB_NOT_CONFIGURED` (step 3 not done yet), `ENDPOINT_ERROR` (endpoint
-  refused — description shown), `NO_BRIDGE` (older Telegram client).
-
-## Step 7 — Point the bot at tg.html and deploy
-
-1. **BotFather → Menu Button** (or `/setmenubutton`) → URL
-   `https://tilexam.pages.dev/tg.html`. The committed `/start` + `/practice`
-   handler already replies with an inline `web_app` button carrying the same
-   URL — update `MINI_APP_URL` in
-   `backend/telegram/tgcloud/handlers/message.js` if your Pages domain differs.
-2. Deploy the code and apply the bot-local schema:
+Code deployment and schema migration are separate commands:
 
 ```bash
-npx tgcloud push       # deploy code (tgcloud/ modules + tgcloud.jsonc)
-npx tgcloud migrate    # apply schema.js to the built-in SQLite
+# Intentional deployment only; neither command is run by the test suite.
+npx tgcloud push tgcloud  # targeted code push; never applies DB migrations
+npx tgcloud migrate       # separate review/apply of schema.js to SQLite
 ```
 
-The message handler ships five commands: `/start` and `/practice` (Mini App
-button), `/help` (lists every command and shows the Mini App button), `/id`
-(prints your numeric Telegram user id — put it into `ADMIN_ID` to become the
-admin) and `/stats` (per-exam question counts, **admin only** — everyone else
-gets a polite refusal).
+The targeted push retains remote-only modules, static hosting, and schedules.
+A full `npx tgcloud push` makes the cloud mirror the local module set and can
+delete remote-only modules; noninteractive deletion confirmation is not a safety
+approval. Do not use `--force` for routine deployment because it disables the
+revision concurrency check. The root `npm run tg:push` script uses the targeted
+form. Changes to `static` or `schedules` configuration blocks are intentionally
+not applied by this targeted workflow; manage those separately and explicitly.
 
-Optionally make the commands show up in Telegram's own command menu
-(BotFather → your bot → Edit Bot → Commands, or `/setcommands`):
+The new tables are additive on a fresh installation. Existing Turso `users`
+rows are **not** implicitly imported or rewritten. Plan a separate reviewed
+migration if old web/Turso progress must be carried over; a first verified visit
+otherwise creates a fresh Serverless profile and progress history.
 
-```
-start - Open the practice app
-practice - Open the question feed (8 per page)
-help - List bot commands
-id - Show your Telegram user id
-stats - Question counts (admin only)
-```
+**TEXT-to-INTEGER account IDs require a manual rebuild.** SDK schema migrations
+do not alter an existing column's declared type. If an earlier preview already
+created `telegram_profiles.account_id` and `telegram_attempts.account_id` as
+TEXT, use `backend/telegram/migrations/001_text_account_ids_to_integer.sql` as a
+review-only runbook: stop writes, back up, inspect every preflight query, and
+rehearse on a restored copy before any explicitly approved production run. The
+script rebuilds both tables in one transaction, casts canonical positive numeric
+IDs, preserves attempts, recalculates XP/counters/levels under the approved
+correct-answer-only rule, recreates indexes, and checks for orphans. Server-graded
+history with inferred keys requires separate manual review and aborts the
+runbook rather than being relabelled automatically. Because active-time/rank
+tracking was dropped, rebuilding an older preview also omits those unused
+columns; retain the backup if they exist. The script is not
+auto-discovered or executed by `tgcloud push` / `tgcloud migrate`. Fresh databases
+should use the additive `schema.js` migration instead. The SQL has been checked
+only against a disposable local SQLite fixture; no live migration has run.
 
-Checklist:
+## 6. Endpoint contract
 
-| Check | Expected |
-| --- | --- |
-| Bot → /practice → button | Mini App opens tg.html; badges show counts **for the admin only** |
-| Tab switch / page Next | 8 questions render; admin: "Page X of Y · N questions · 8 per page"; others: "Page X · 8 per page" |
-| /help | lists every command and shows the Mini App button |
-| First fetch | your Telegram identity lands in Turso `users` (tg_id row **with username**) |
-| /id | replies with your numeric Telegram user id |
-| /stats | per-exam counts — admin only; everyone else: "Question counts are visible to the admin only." |
-| Open tg.html in a plain browser | lock screen; zero endpoint calls in the network tab |
-| Forged/manufactured initData call | platform rejects with 401 (`err.type === 'UNAUTHORIZED'`) |
-| Before step 3 done | endpoints answer `DB_NOT_CONFIGURED` |
-| `attempts` duplicate replay (later) | no duplicate row (WHERE NOT EXISTS guard) |
-| Daily reminder schedule (later) | fires at the cron time, no duplicate on missed ticks |
+All endpoints receive the verified Telegram context automatically.
 
-## Resource rules (why this stays cheap)
-
-1. **Zero always-on compute.** Telegram isolates scale to zero with ~ms cold
-   starts; Pages is free static hosting; the future web backend can be the
-   smallest instance any host offers.
-2. **Content is served two ways, both cheap.** Web pages render *client-side*
-   from static shards — DB reads per question: zero. The Mini App feed is the
-   deliberate exception: one pipeline read serves 8 rows per page view —
-   still bytes-scale per request, never corpus-scale.
-3. **One round trip per user action.** Feed pages, and later attempt writes,
-   go as one Turso `/v2/pipeline` batch (user upsert + reads/writes), not N
-   queries. Non-admins skip the COUNT statement entirely.
-4. **Small rows only.** Turso stores user events (bytes-scale); the corpus
-   (megabytes-scale) is imported once by `scripts/turso/upload.mjs` and read
-   with LIMIT/OFFSET — keeps the free tier healthy.
-5. **No polling.** Reminders come from `tasks`/`schedules`.
-6. **Hot reads collapse into the runtime's `cache` store** (ephemeral,
-   read-through) for leaderboards/streak summaries; durable `kv` holds
-   per-chat settings. Neither replaces Turso for user data.
-
-Constraints that shape the code (Dec 8 2026 spec):
-
-| Constraint | Consequence for Tilexam |
-| --- | --- |
-| No foreign keys | App-level integrity; `user_id`/`uid` strings, consistent with the web schema |
-| No npm / no Node built-in SQL client | Turso over HTTP pipeline with the SDK's `fetch` (`lib/turso.js`) |
-| No runtime secret store | Credentials + `ADMIN_ID` ship inside the deployed module `lib/turso-config.js` — filled locally, `skip-worktree`, never committed (§3) |
-| Tasks at-most-once, no retries | Reminders are advisory; writes are idempotent (client ts keys) |
-| Flat folders | `handlers/`, `endpoints/`, `tasks/` are flat — one file per update type / endpoint / task name; only `lib/` may nest |
-| 24 h task horizon | Recurring jobs use the `schedules` cron block |
-| `cache` ephemeral, `kv` durable | `kv` = per-chat settings; `cache` fronts TTL reads |
-| No published CPU/memory quotas | Keep handlers small (one batch, one reply) |
-
-## Rollout order
-
-| Phase | Ships | Notes |
+| Endpoint | Input | Result / purpose |
 | --- | --- | --- |
-| 1 | **Shipped:** Mini App feed — `frontend/tg.html` + `getQuestions`/`getMeta` against Turso; Telegram identity upsert (user_id + username); `/start` `/practice` `/help` `/id` `/stats` handler; ADMIN_ID count gating | Web pages keep static shards |
-| 1b | attempts / bookmarks / results endpoints (contract above) | Idempotent writes; streaks light up |
-| 2 | `tasks/` reminders, leaderboard read endpoint | Advisory; cron via `schedules` |
-| 3 | Web backend with the same contract, `users` rows linked `tg_id ↔ email` | Web + Telegram share one progress file |
+| `getQuestions` | `{ exam, page?, subject? }` | Eight raw questions plus server-computed `grading` capability; `hasMore` for everyone, `total`/`pages` only for `ADMIN_ID`. |
+| `getMeta` | `{}` | Safe profile summary; per-exam counts only for `ADMIN_ID`. |
+| `getProfile` | `{}` | Creates/refreshes the profile, then returns `profile`, `progress`, and eight recent attempts. |
+| `getAttempts` | `{ questionUids: string[] }` | Latest saved attempt for each requested question belonging to the verified user; restores answers after reopening. |
+| `recordAttempt` | `{ attemptId, questionUid, mode, answer }` | Reloads the question from Turso, grades on the server, stores the attempt, and returns updated progress. |
+| `getAdminOverview` | `{}` | Read-only totals/recent safe profile fields; rejects non-admins. |
 
-Deliberately **not** moved to any backend: corpus regeneration (GitHub
-Actions), `admin.html` tooling, question content for the web pages (static
-shards stay the primary source; Turso is the fallback/sync copy).
+`recordAttempt` accepts only validated choice, integer, or explicit self-assessment
+payloads.  It ignores any client attempt to supply correctness, XP, role, member
+number, or a different user identity.  Machine-graded questions require the
+appropriate answer type. Only explicit, valid keys are machine-graded. Inferred,
+ambiguous, conflicting, or malformed keys require explicit self-assessment and
+are labelled `gradingMode: 'self'`; they are never represented as server-verified
+grades.
+
+The attempt ID must match `[A-Za-z0-9_-]{8,80}`. Replaying the same ID for the
+same account and question returns the saved snapshot without regrading the
+current corpus, even if the question was edited or deleted. Using it for another
+account or question is rejected. The browser retains the ID across a failed
+request so a retry does not create a duplicate.
+
+## 7. Progress rules
+
+The approved rules are server-side and deterministic:
+
+- Only a **correct machine-graded answer** earns **10 XP**. Incorrect attempts
+  and explicitly self-assessed attempts earn 0 XP. Each new attempt ID is
+  evaluated once; retrying the same ID never awards XP twice. A new attempt on
+  an already-attempted question can earn XP only when it is correct and
+  machine-graded.
+- Approved level thresholds are cumulative: level 1 starts at 0 XP, level 2 at
+  100 XP, level 3 at 300 XP, level 4 at 600 XP, and level 5 at 1000 XP. In
+  general, `xpForLevel(L) = 50 × (L − 1) × L`; advancing from level L costs
+  `100 × L` XP.
+- Streaks use UTC calendar days and are updated when attempts are recorded.
+  They do not grant XP or permissions.
+
+**Active-time tracking and cosmetic ranks are dropped for now** at the user's
+direction. There is no heartbeat endpoint, browser activity timer, or rank
+calculation in this phase. If that feature is revived later, its semantics must
+be confirmed separately; administrative roles remain unrelated and are designed
+in `ideas.md`.
+
+## 8. Mini App behavior
+
+`frontend/tg.html` and `frontend/src/tg-app.ts` provide:
+
+- a mobile practice feed with exam tabs, stable pagination, interactive choice /
+  numeric answers, solution reveal, and explicit self-assessment;
+- a **My progress** view with Telegram display name/username, automatic account
+  ID, approved member number when present, attempts, correct answers, accuracy,
+  correct-answer XP, level, streaks, and recent attempts;
+- saved-attempt restoration through `getAttempts`, so closing and reopening the
+  Mini App reloads server-side progress rather than relying on localStorage;
+- a read-only admin overview only when the verified profile is the configured
+  top admin.
+
+The page has no Turso script or credential, no account-ID secret, and no
+`data.js`/static-shard loader (that loader fetches eager question banks). It loads
+only the self-hosted `math.js` renderer for question notation and waits for that
+renderer before the first question paint; this does not fetch question data.
+Outside Telegram, empty `initData` shows the lock screen and makes no endpoint calls.
+There is deliberately no static-question fallback on this gated page.
+
+## 9. Local verification (no deployment)
+
+```bash
+npm run test:telegram
+npm run test:telegram-deploy  # requires the local @tgcloud/cli dev dependency
+node scripts/ci/check-bank.mjs
+node scripts/turso/upload.mjs --dry-run
+npx -y esbuild frontend/src/*.ts --outdir=/tmp/tilexam-dist
+```
+
+The deployment rehearsal uses the real CLI against a loopback mock and fake
+credentials in a temporary copy. It checks secret redaction, targeted-push
+preservation of remote-only modules/static/schedules, revision-conflict failure,
+and that no migration endpoint is called. It does not verify production behavior.
+
+The Telegram tests cover HMAC vectors, numeric ID distribution, increasing level
+thresholds, correct-answer-only XP, fail-closed answer grading, profile
+creation/refresh, private field allow-listing, attempt idempotency and snapshot
+restoration, admin pagination, and database-fault handling using an in-memory
+SDK double. Neither suite contacts Telegram, Turso, or production data. A real
+Telegram client and a reviewed staging migration are still required before
+release; local mocks are not a substitute for that end-to-end check, including
+real SDK conflict/transaction behavior.
+
+## Rollout boundaries
+
+| Phase | Status |
+| --- | --- |
+| Static Pages frontend + Telegram feed + Turso questions | Existing |
+| Automatic numeric Telegram profiles, mobile profile/progress, persistent attempts, correct-answer XP and levels | Implemented in this working tree; not deployed by the tests |
+| Active-time tracking and cosmetic ranks | Dropped for now at the user's direction |
+| Top-admin member-number requests/approval and audited role delegation | Design only — see `ideas.md` |
+| Officer/sergeant/vice-commander RBAC and secure admin-panel enforcement | Later phase — see `ideas.md` |
+| Reminders, leaderboards, web-account linking | Later phase; no schedules are enabled in `tgcloud.jsonc` |

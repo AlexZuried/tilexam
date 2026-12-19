@@ -12,15 +12,19 @@
 
    Input:  { exam: 'JEE Main' | 'JEE Advanced' | 'NEET', page?: 1, subject?: '' }
    Output: { ok, exam, subject, page, limit: 8, questions: [...], hasMore }
-           + { total, pages } when the caller is the admin
+           + { total, pages } when the caller is the admin. Each question also
+           carries server-computed grading capability (never a client grade).
 
-   One pipeline round trip. Page size is fixed server-side so the "8 per
-   page" contract cannot be overridden. */
+   Normal feeds use one Turso pipeline round trip; an out-of-range admin page
+   is fetched again after clamping so its SQL OFFSET matches the returned page.
+   Profile creation is best-effort so a rolling schema deployment does not take
+   down question browsing. Page size is fixed server-side. */
 
 import { EndpointError } from 'sdk';
 import { configured, pipeline, q } from '../lib/turso.js';
 import { isAdmin } from '../lib/turso-config.js';
-import { upsertTelegramUserStmt } from '../lib/users.js';
+import { ensureTelegramProfileBestEffort, requireTelegramUser } from '../lib/users.js';
+import { gradingCapability, withQuestionType } from '../lib/answers.js';
 
 const PAGE_SIZE = 8;
 const EXAMS = ['JEE Main', 'JEE Advanced', 'NEET'];
@@ -34,18 +38,17 @@ function safeParse(text) {
 }
 
 function toQuestion(r) {
+  const data = withQuestionType(safeParse(r[10]), r[8]);
   return {
     uid: r[0], exam: r[1], year: r[2], paper_id: r[3], paper_title: r[4],
     subject: r[5], number: r[6], chapter: r[7], type: r[8], difficulty: r[9],
-    data: safeParse(r[10])
+    data,
+    grading: data ? gradingCapability(data) : { mode: 'self', answerType: 'self', answerInferred: false }
   };
 }
 
 export default async function (input, ctx) {
-  const tgUser = ctx && ctx.initData && ctx.initData.user;
-  if (!tgUser) {
-    throw new EndpointError('Telegram identity missing - open the Mini App from the bot.', { code: 'UNAUTHORIZED' });
-  }
+  const { user: tgUser, chat } = requireTelegramUser(ctx);
   if (!configured()) {
     throw new EndpointError('Database not configured on the bot backend yet.', { code: 'DB_NOT_CONFIGURED' });
   }
@@ -59,13 +62,15 @@ export default async function (input, ctx) {
   const whereArgs = subject ? [exam, subject] : [exam];
   // Over-fetch by one row for non-admins so `hasMore` needs no COUNT(*).
   const fetchLimit = admin ? PAGE_SIZE : PAGE_SIZE + 1;
-  const selectStmt = q(
+  const selectPage = pageNumber => q(
     BASE_SQL + where + ' ORDER BY q.paper_id, CAST(q.number AS INTEGER), q.uid LIMIT ? OFFSET ?',
-    whereArgs.concat([fetchLimit, (page - 1) * PAGE_SIZE])
+    whereArgs.concat([fetchLimit, (pageNumber - 1) * PAGE_SIZE])
   );
 
+  await ensureTelegramProfileBestEffort(tgUser, chat);
+
   if (!admin) {
-    const [, rowsRes] = await pipeline([upsertTelegramUserStmt(tgUser), selectStmt]);
+    const [rowsRes] = await pipeline([selectPage(page)]);
     const questions = rowsRes.rows.slice(0, PAGE_SIZE).map(toQuestion).filter(row => row.data);
     return {
       ok: true, exam, subject,
@@ -76,14 +81,16 @@ export default async function (input, ctx) {
   }
 
   // Admin: same feed plus the counts for the dashboard-style pager.
-  const [, countRes, rowsRes] = await pipeline([
-    upsertTelegramUserStmt(tgUser),
+  const [countRes, initialRowsRes] = await pipeline([
     q('SELECT COUNT(*) FROM questions q' + where, whereArgs),
-    selectStmt
+    selectPage(page)
   ]);
-  const total = countRes.rows[0][0];
+  const total = Number(countRes.rows[0] && countRes.rows[0][0]) || 0;
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const safePage = Math.min(page, pages);
+  const rowsRes = safePage === page
+    ? initialRowsRes
+    : (await pipeline([selectPage(safePage)]))[0];
   const questions = rowsRes.rows.slice(0, PAGE_SIZE).map(toQuestion).filter(row => row.data);
   return {
     ok: true, exam, subject,

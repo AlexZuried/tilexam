@@ -110,7 +110,11 @@
     const start = $('#p-start');
     const list = MX.Bank.filter(cfg);
     if (list.length) {
-      el.innerHTML = icon('zap', 15) + ' <b>' + list.length + '</b> question' + (list.length === 1 ? '' : 's') + ' match your filters';
+      const total = MX.Bank.counts().total;
+      const loaded = MX.Bank.all().length;
+      const partialScope = !cfg.exam && total > loaded;
+      el.innerHTML = icon('zap', 15) + ' <b>' + list.length + '</b> question' + (list.length === 1 ? '' : 's') + ' match your filters' +
+        (partialScope ? '<span class="preview-scope">Showing the loaded general banks only. Select an exam to search the full ' + total.toLocaleString() + '-question catalog.</span>' : '');
     } else {
       const meta = cfg.exam && cfg.year ? MX.Bank.yearMeta(cfg.exam, cfg.year) : null;
       el.innerHTML = icon('info', 15) + ' No questions match - try widening the filters' +
@@ -157,15 +161,19 @@
       sessionId: 'practice' // F1: survive a refresh, resumable via banner
     });
     session.mount(area);
+    session.scrollToQuestion();
     const back = document.createElement('button');
-    back.className = 'btn btn--ghost btn--sm';
+    back.className = 'btn btn--ghost btn--sm session-back';
     back.innerHTML = icon('arrowLeft', 15) + ' Change filters';
-    back.style.marginTop = '16px';
     back.addEventListener('click', () => {
       session.destroy();
       area.classList.add('hidden');
       config.classList.remove('hidden');
       updateCountPreview(readCfg());
+      const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      config.scrollIntoView({ block: 'start', behavior: reduce ? 'auto' : 'smooth' });
+      const exam = $('#f-exam');
+      if (exam) exam.focus({ preventScroll: true });
     });
     area.appendChild(back);
   }
@@ -201,11 +209,12 @@
       const area = $('#practice-area');
       area.classList.remove('hidden');
       area.innerHTML = '';
-      new MX.PracticeSession({
+      const session = new MX.PracticeSession({
         questions: qs, mode: saved.mode || 'practice',
         title: saved.title || 'Practice session', sessionId: slot
-      }).mount(area);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+      session.mount(area);
+      session.scrollToQuestion();
     });
     $('#resume-no', banner).addEventListener('click', () => {
       store.remove('mx_practicestate_' + slot);

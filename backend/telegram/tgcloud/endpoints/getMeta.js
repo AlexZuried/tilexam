@@ -1,40 +1,30 @@
-/* getMeta - Mini App tab metadata.
-   Called by tg.html with Telegram.WebApp.Serverless.call('getMeta').
-
-   Per-exam QUESTION COUNTS are admin-only: the `exams` map is returned only
-   when the platform-verified caller's Telegram id matches ADMIN_ID
-   (tgcloud/lib/turso-config.js). Every caller still gets auto-verified and
-   upserted into Turso `users`, but non-admins receive no counts at all.
-
-   Input:  {}
-   Output: { ok, user: { name } }                                  (everyone)
-           { ok, user: { name }, exams: { 'JEE Main': n, ... } }   (admin only) */
+/* getMeta - Mini App tab metadata and server-verified profile summary.
+ * Per-exam QUESTION COUNTS remain admin-only.  Profile/progress creation lives
+ * in Serverless SQLite; question counts still come from Turso. */
 
 import { EndpointError } from 'sdk';
 import { configured, pipeline, q } from '../lib/turso.js';
 import { isAdmin } from '../lib/turso-config.js';
-import { upsertTelegramUserStmt, displayNameOf } from '../lib/users.js';
+import { ensureTelegramProfileBestEffort, publicProfile, requireTelegramUser } from '../lib/users.js';
 
 export default async function (input, ctx) {
-  const tgUser = ctx && ctx.initData && ctx.initData.user;
-  if (!tgUser) {
-    throw new EndpointError('Telegram identity missing - open the Mini App from the bot.', { code: 'UNAUTHORIZED' });
-  }
+  const { user, chat } = requireTelegramUser(ctx);
   if (!configured()) {
     throw new EndpointError('Database not configured on the bot backend yet.', { code: 'DB_NOT_CONFIGURED' });
   }
+  const row = await ensureTelegramProfileBestEffort(user, chat);
+  const userView = row ? publicProfile(row, user) : {
+    username: user.username ? String(user.username).trim() : '',
+    displayName: [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || 'Telegram learner',
+    isAdmin: isAdmin(user)
+  };
 
-  if (isAdmin(tgUser)) {
-    const [, metaRes] = await pipeline([
-      upsertTelegramUserStmt(tgUser),
-      q('SELECT exam, COUNT(*) FROM questions GROUP BY exam')
-    ]);
+  if (isAdmin(user)) {
+    const [metaRes] = await pipeline([q('SELECT exam, COUNT(*) FROM questions GROUP BY exam')]);
     const exams = {};
-    metaRes.rows.forEach(r => { exams[r[0]] = r[1]; });
-    return { ok: true, user: { name: displayNameOf(tgUser) }, exams };
+    metaRes.rows.forEach(r => { exams[r[0]] = Number(r[1]) || 0; });
+    return { ok: true, user: userView, exams };
   }
 
-  // Non-admin: record the verified identity, reveal no counts.
-  await pipeline([upsertTelegramUserStmt(tgUser)]);
-  return { ok: true, user: { name: displayNameOf(tgUser) } };
+  return { ok: true, user: userView };
 }

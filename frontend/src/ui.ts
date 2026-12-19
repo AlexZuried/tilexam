@@ -258,12 +258,38 @@
     const panel = $('#mobile-nav');
     if (burger && panel) {
       if (!burger.innerHTML) burger.innerHTML = icon('menu', 20); // visible before first toggle
-      burger.addEventListener('click', () => {
-        const open = panel.classList.toggle('open');
-        burger.setAttribute('aria-expanded', open);
+      panel.setAttribute('role', 'navigation');
+      panel.setAttribute('aria-label', 'Mobile');
+      const setMenu = (open, returnFocus) => {
+        panel.classList.toggle('open', open);
+        burger.setAttribute('aria-expanded', String(open));
+        burger.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
         burger.innerHTML = icon(open ? 'x' : 'menu', 20);
+        if (!open && returnFocus) burger.focus();
+      };
+      burger.addEventListener('click', () => setMenu(!panel.classList.contains('open'), false));
+      panel.addEventListener('click', e => { if (e.target.closest('a')) setMenu(false, false); });
+      document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && panel.classList.contains('open')) setMenu(false, true);
       });
+      document.addEventListener('click', e => {
+        // The toggle replaces its SVG on open, so the original click target is
+        // detached by the time this bubble listener runs. composedPath still
+        // identifies that click as inside the button; contains() alone does not.
+        const eventPath = typeof e.composedPath === 'function' ? e.composedPath() : [];
+        if (panel.classList.contains('open') && !panel.contains(e.target) &&
+          !burger.contains(e.target) && !eventPath.includes(burger)) setMenu(false, false);
+      });
+      window.addEventListener('resize', () => { if (window.innerWidth > 1080) setMenu(false, false); });
     }
+    const currentFile = location.pathname.split('/').pop() || 'index.html';
+    const navAliases = { 'exam.html': 'exams.html', 'mock-test.html': 'mock-tests.html' };
+    const activeFile = navAliases[currentFile] || currentFile;
+    $$('.nav-link[href]').forEach(link => {
+      const file = link.getAttribute('href').split('?')[0];
+      if (file === activeFile) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    });
     if (MX.Auth) {
       MX.Auth.onChange(renderNavAuth);
       MX.Auth.ready.then(() => renderNavAuth(MX.Auth.user())).catch(console.error);

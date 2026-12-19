@@ -11,6 +11,23 @@
   const TYPE_LABEL = { mcq: 'MCQ', mcqm: 'Multi-correct', integer: 'Numerical', subjective: 'Subjective', 'fill-blanks': 'Fill blanks', 't/f': 'True or False' };
 
   class PracticeSession {
+    // Type-only field declarations keep the existing JavaScript-style constructor
+    // intact while giving TypeScript the class shape (declare emits no JS fields).
+    declare questions: any[];
+    declare mode: string;
+    declare title: string;
+    declare subtitle: string;
+    declare record: boolean;
+    declare sessionId: string | null;
+    declare _unloadHandler: ((event: any) => void) | null;
+    declare _keyHandler: ((event: KeyboardEvent) => void) | null;
+    declare idx: number;
+    declare startedAt: number;
+    declare results: Map<string, any>;
+    declare finished: boolean;
+    declare _timerInt: ReturnType<typeof setInterval> | null;
+    declare el: HTMLElement;
+
     /**
      * @param {object} cfg
      * @param {Array}  cfg.questions  flat normalized question objects
@@ -96,12 +113,19 @@
     _bindUnload() {
       if (!this._sessionKey()) return;
       this._unloadHandler = e => {
+        this._saveSession();
         if (this.finished) return;
         e.preventDefault(); e.returnValue = '';
       };
       window.addEventListener('beforeunload', this._unloadHandler);
+      window.addEventListener('pagehide', this._unloadHandler);
     }
-    _unbindUnload() { if (this._unloadHandler) { window.removeEventListener('beforeunload', this._unloadHandler); this._unloadHandler = null; } }
+    _unbindUnload() {
+      if (!this._unloadHandler) return;
+      window.removeEventListener('beforeunload', this._unloadHandler);
+      window.removeEventListener('pagehide', this._unloadHandler);
+      this._unloadHandler = null;
+    }
 
     /* ---------- data helpers ---------- */
     get current() { return this.questions[this.idx]; }
@@ -136,7 +160,7 @@
         '<div id="q-area"></div>' +
         '<div class="q-footer">' +
         '<button class="btn btn--ghost" id="btn-prev">' + icon('arrowLeft', 16) + ' Previous</button>' +
-        '<div class="q-dots" id="q-dots" aria-label="Question navigation"></div>' +
+        '<div class="q-dots" id="q-dots" role="group" aria-label="Question navigation"></div>' +
         '<div class="flex">' +
         '<button class="btn btn--primary" id="btn-next">Next ' + icon('arrowRight', 16) + '</button>' +
         '<button class="btn btn--soft" id="btn-finish">Finish</button></div></div>';
@@ -154,7 +178,7 @@
       if (!q) return;
       const res = this.results.get(q.uid);
 
-      area.innerHTML = '<div class="q-card" data-uid="' + escapeHTML(q.uid) + '">' +
+      area.innerHTML = '<div class="q-card" data-uid="' + escapeHTML(q.uid) + '" tabindex="-1" role="group" aria-label="Question ' + (this.idx + 1) + ' of ' + this.questions.length + '">' +
         questionHeadHTML(q, { index: this.idx, total: this.questions.length }) +
         '<div class="q-input-area"></div>' +
         '<div class="explain hidden" id="explain"></div></div>';
@@ -168,8 +192,14 @@
       else if ((q.type === 'subjective' || q.type === 'fill-blanks') && !q.options.length) this._renderSelfAssess(inputArea, q, res);
       else this._renderMCQ(inputArea, q, res); // mcq / t-f / fallback
 
+      // A resumed answered question must retain its feedback as well as its
+      // score; otherwise the card looks answered but the solution is blank.
+      if (res && (q.hasAnswer || q.solutionText)) this._showExplain(q, res.picked);
       this._renderDots();
       this._updateScorebar();
+      const prev = $('#btn-prev', this.el), next = $('#btn-next', this.el);
+      if (prev) prev.disabled = this.idx === 0;
+      if (next) next.disabled = this.idx === this.questions.length - 1;
       this._saveSession();
     }
 
@@ -327,12 +357,13 @@
       this._showExplain(q, picked);
       this._updateScorebar();
       this._renderDots();
+      this._saveSession();
     }
 
     _paintAnswered(q, res) {
-      const card = this.el.querySelector('.q-card[data-uid="' + CSS.escape(q.uid) + '"]');
+      const card = this.el.querySelector<HTMLElement>('.q-card[data-uid="' + CSS.escape(q.uid) + '"]');
       if (!card) return;
-      card.querySelectorAll('.opt').forEach(btn => {
+      card.querySelectorAll<HTMLButtonElement>('.opt').forEach(btn => {
         const label = btn.dataset.label;
         const isCorrectOpt = q.correctLabels.includes(label);
         const isPicked = res.picked.includes(label);
@@ -342,13 +373,13 @@
         if (isPicked && !isCorrectOpt && q.hasAnswer) btn.classList.add('is-wrong');
         if (isPicked && !q.hasAnswer) btn.classList.add('is-selected');
       });
-      const intIn = card.querySelector('#int-input');
+      const intIn = card.querySelector<HTMLInputElement>('#int-input');
       if (intIn) intIn.disabled = true;
-      const intChk = card.querySelector('#int-check');
+      const intChk = card.querySelector<HTMLButtonElement>('#int-check');
       if (intChk) { intChk.disabled = true; }
-      const mcqChk = card.querySelector('#mcq-check');
+      const mcqChk = card.querySelector<HTMLButtonElement>('#mcq-check');
       if (mcqChk) { mcqChk.disabled = true; mcqChk.innerHTML = 'Checked'; }
-      const multiChk = card.querySelector('#multi-check');
+      const multiChk = card.querySelector<HTMLButtonElement>('#multi-check');
       if (multiChk) { multiChk.disabled = true; multiChk.innerHTML = 'Checked'; }
       const hint = card.querySelector('.check-hint');
       if (hint) hint.textContent = '';
@@ -363,10 +394,21 @@
     }
 
     /* ---------- navigation ---------- */
-    next() { if (this.idx < this.questions.length - 1) { this.idx++; this._renderQuestion(); this._scrollTop(); } else this.finish(); }
+    next() { if (this.idx < this.questions.length - 1) { this.idx++; this._renderQuestion(); this._scrollTop(); } }
     prev() { if (this.idx > 0) { this.idx--; this._renderQuestion(); this._scrollTop(); } }
     jump(i) { this.idx = MX.clamp(i, 0, this.questions.length - 1); this._renderQuestion(); this._scrollTop(); }
-    _scrollTop() { window.scrollTo({ top: 0, behavior: 'smooth' }); }
+    scrollToQuestion() { this._scrollTop(); }
+    _scrollTop() {
+      const header = document.querySelector('.site-header');
+      const offset = (header ? header.getBoundingClientRect().height : 0) + 12;
+      // Measure the non-sticky session container. A stuck scorebar reports its
+      // viewport position, which would preserve the old mid-question scroll.
+      const top = Math.max(0, this.el.getBoundingClientRect().top + window.scrollY - offset);
+      const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      window.scrollTo({ top, behavior: reduce ? 'auto' : 'smooth' });
+      const card = this.el.querySelector<HTMLElement>('.q-card');
+      if (card) card.focus({ preventScroll: true });
+    }
 
     _renderDots() {
       const wrap = $('#q-dots', this.el);
@@ -377,7 +419,8 @@
         let cls = 'q-dot';
         if (i === this.idx) cls += ' q-dot--current';
         if (r) cls += r.status === 'correct' ? ' q-dot--done' : ' q-dot--wrong';
-        return '<button class="' + cls + '" data-i="' + i + '" aria-label="Go to question ' + (i + 1) + '">' + (i + 1) + '</button>';
+        return '<button class="' + cls + '" data-i="' + i + '" aria-label="Go to question ' + (i + 1) + '"' +
+          (i === this.idx ? ' aria-current="step"' : '') + '>' + (i + 1) + '</button>';
       };
       if (n <= 30) {
         wrap.innerHTML = this.questions.map((_, i) => dot(i)).join('');
@@ -420,19 +463,20 @@
     _bindKeys() {
       this._keyHandler = e => {
         if (this.finished) return;
-        const tag = (e.target.tagName || '').toLowerCase();
-        if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target.isContentEditable) return;
+        const target = e.target as HTMLElement | null;
+        const tag = (target?.tagName || '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return;
         const q = this.current;
         if (!q) return;
         const keyMap = { '1': 'A', '2': 'B', '3': 'C', '4': 'D', a: 'A', b: 'B', c: 'C', d: 'D' };
         const k = e.key.toLowerCase();
         if (keyMap[k] && !this.results.get(q.uid)) {
-          const btn = this.el.querySelector('.q-card .opt[data-label="' + keyMap[k] + '"]');
+          const btn = this.el.querySelector<HTMLButtonElement>('.q-card .opt[data-label="' + keyMap[k] + '"]');
           if (btn && !btn.disabled) { btn.click(); return; }
           e.preventDefault();
         }
         if (e.key === 'Enter' && !this.results.get(q.uid)) {
-          const chk = this.el.querySelector('#mcq-check') || this.el.querySelector('#multi-check');
+          const chk = this.el.querySelector<HTMLButtonElement>('#mcq-check') || this.el.querySelector<HTMLButtonElement>('#multi-check');
           if (chk && !chk.disabled) { e.preventDefault(); chk.click(); return; }
         }
         if (e.key === 'ArrowRight') this.next();

@@ -5,10 +5,13 @@
   "scripts": {
     "build": "esbuild frontend/src/*.ts --outdir=frontend/dist",
     "check": "tsc --noEmit -p tsconfig.json",
+    "test:telegram": "node scripts/ci/test-telegram.mjs && node --experimental-vm-modules scripts/ci/test-telegram-users.mjs",
+    "test:telegram-deploy": "node scripts/ci/test-telegram-deploy.mjs",
+    "test:turso": "node scripts/ci/test-turso-importer.mjs && python3 scripts/turso/audit_schema.py --fixture --check",
     "tg:login": "cd backend/telegram && tgcloud login",
     "tg:status": "cd backend/telegram && tgcloud status",
     "tg:diff": "cd backend/telegram && tgcloud diff",
-    "tg:push": "cd backend/telegram && tgcloud push",
+    "tg:push": "cd backend/telegram && tgcloud push tgcloud",
     "tg:migrate": "cd backend/telegram && tgcloud migrate",
     "tg:run": "cd backend/telegram && tgcloud run"
   },

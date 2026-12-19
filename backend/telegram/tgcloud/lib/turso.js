@@ -7,7 +7,8 @@
    Schema (created by scripts/turso/upload.mjs - docs/turso.md):
      papers(exam, year, paper_id, title, date, languages, listed, subject_counts, pdf_url, url)
      questions(uid, exam, year, paper_id, subject, number, chapter, type, difficulty, data)
-     users / attempts / bookmarks / results / streak_days (user tables)
+   Legacy web tables may still exist, but Telegram profiles/attempts/XP/levels
+   are stored in Serverless SQLite (schema.js), not written here.
    `questions.data` holds the raw source-format question JSON; the Mini App
    rebuilds the display shape from it (frontend/src/tg-app.ts). */
 

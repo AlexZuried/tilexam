@@ -8,6 +8,11 @@ name: CI
 #   files (scripts/ci/check-bank.mjs) so a missing/corrupt shard or a stale
 #   manifest can never deploy - data.ts would show users the "question bank
 #   failed to load" banner instead.
+# telegram-tests: runs identity/grading/persistence regressions and rehearses the
+#   pinned Telegram CLI against a loopback mock with fake credentials. It uses no
+#   production secrets and makes no Telegram/Turso requests.
+# turso-offline: checks importer batching/upserts/dry-run safety against a
+#   loopback mock and compares query plans in temporary SQLite; never live Turso.
 #
 # Post-restructure (docs/DEPLOYMENT.md §6): the corpus-render job builds
 # frontend/src/*.ts to frontend/dist first - test.js loads the BUILT
@@ -60,3 +65,35 @@ jobs:
           node-version: 20
       - name: Bank integrity check
         run: node scripts/ci/check-bank.mjs
+
+  turso-offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+      - name: Importer wire safety and offline schema/query-plan checks
+        run: npm run test:turso
+
+  telegram-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+      - name: Telegram identity, grading, and persistence tests
+        run: |
+          npm run test:telegram
+          find backend/telegram/tgcloud -name '*.js' -exec node --check {} \;
+      - name: Rehearse Telegram deployment offline
+        env:
+          CLI_INSTALL_DIR: ${{ runner.temp }}/tgcloud-cli-test
+        run: |
+          npm install --prefix "$CLI_INSTALL_DIR" --no-save --ignore-scripts \
+            --no-audit --no-fund --loglevel=error @tgcloud/cli@0.3.0
+          node scripts/ci/test-telegram-deploy.mjs --cli \
+            "$CLI_INSTALL_DIR/node_modules/@tgcloud/cli/bin/tgcloud.js"

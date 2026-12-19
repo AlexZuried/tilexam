@@ -91,7 +91,7 @@
           '<div class="flex between mb-16" style="flex-wrap:wrap">' +
           '<button class="btn btn--ghost btn--sm" id="q-clear-deep">' + icon('arrowLeft', 15) + ' All questions</button>' +
           '<span class="badge badge--primary">Shared question</span></div>' +
-          questionReviewHTML(dq);
+          questionReviewHTML(dq, 0);
       }
       const clr = $('#q-clear-deep');
       if (clr) clr.addEventListener('click', () => { state.deepUid = ''; renderQuestions(); });
@@ -151,7 +151,8 @@
     if (!slice.length) {
       html += emptyState('search', 'No questions found', 'Adjust the filters or search with a different keyword.');
     } else {
-      html += '<div id="q-list">' + slice.map(q => questionReviewHTML(q)).join('') + '</div>';
+      html += '<div id="q-list">' + slice.map((q, i) =>
+        questionReviewHTML(q, (state.page - 1) * PER_PAGE + i)).join('') + '</div>';
       if (totalPages > 1) {
         html += '<div class="pagination">' +
           '<button class="page-btn" id="pg-prev"' + (state.page <= 1 ? ' disabled' : '') + ' aria-label="Previous page">&larr;</button>' +
@@ -187,6 +188,7 @@
       if (reveal) { ex.innerHTML = explainInner(q); ex.classList.remove('hidden'); }
       else ex.classList.add('hidden');
       btn.textContent = reveal ? 'Hide answer' : 'Show answer';
+      btn.setAttribute('aria-expanded', String(reveal));
     }));
     main.querySelectorAll('.q-card .q-actions').forEach(z => {
       const uid = z.closest('.q-card').dataset.uid;
@@ -215,17 +217,27 @@
     return html;
   }
 
-  function questionReviewHTML(q) {
+  function questionReviewHTML(q, index) {
+    // ARIA ID references are token lists, so raw UIDs (which may contain
+    // whitespace) are unsafe here. The rendered index is unique within a view.
+    const answerId = 'answer-q-' + (index + 1);
     return '<div class="q-card mb-16" data-uid="' + escapeHTML(q.uid) + '" style="margin-bottom:16px">' +
       questionHeadHTML(q, { yearBadge: true }) +
       '<div class="opt-zone">' + optionsStaticHTML(q, {}) + '</div>' +
-      '<div class="explain hidden"></div>' +
-      '<div class="mt-16"><button class="btn btn--soft btn--sm qa-toggle">Show answer</button></div></div>';
+      '<div class="explain hidden" id="' + answerId + '"></div>' +
+      '<div class="mt-16"><button class="btn btn--soft btn--sm qa-toggle" type="button" aria-expanded="false" aria-controls="' + answerId + '">Show answer</button></div></div>';
   }
 
   function syncTabs() {
-    $('#tab-papers').classList.toggle('active', state.tab === 'papers');
-    $('#tab-questions').classList.toggle('active', state.tab === 'questions');
+    const papers = state.tab === 'papers';
+    const paperTab = $('#tab-papers'), questionTab = $('#tab-questions'), panel = $('#pyq-main');
+    paperTab.classList.toggle('active', papers);
+    questionTab.classList.toggle('active', !papers);
+    paperTab.setAttribute('aria-selected', String(papers));
+    questionTab.setAttribute('aria-selected', String(!papers));
+    paperTab.tabIndex = papers ? 0 : -1;
+    questionTab.tabIndex = papers ? -1 : 0;
+    panel.setAttribute('aria-labelledby', papers ? 'tab-papers' : 'tab-questions');
   }
 
   function init() {
@@ -284,6 +296,18 @@
 
       $('#tab-papers').addEventListener('click', () => { state.tab = 'papers'; state.paperId = null; syncTabs(); papersView(); });
       $('#tab-questions').addEventListener('click', () => { state.tab = 'questions'; state.page = 1; syncTabs(); renderQuestions(); });
+      const tabButtons = [$('#tab-papers'), $('#tab-questions')];
+      tabButtons.forEach((tab, i) => tab.addEventListener('keydown', e => {
+        let next = null;
+        if (e.key === 'ArrowRight') next = (i + 1) % tabButtons.length;
+        else if (e.key === 'ArrowLeft') next = (i + tabButtons.length - 1) % tabButtons.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = tabButtons.length - 1;
+        if (next === null) return;
+        e.preventDefault();
+        tabButtons[next].focus();
+        tabButtons[next].click();
+      }));
 
       syncTabs();
       if (state.tab === 'questions') renderQuestions(); else papersView();
