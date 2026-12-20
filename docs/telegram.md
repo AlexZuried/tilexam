@@ -157,14 +157,21 @@ credentials.  This repository does not assume an unverified runtime secret-store
 or Node crypto API; the dedicated server module is the current configuration
 boundary.
 
-### GitHub Actions deployment (automatic on `main`)
+### GitHub Actions migration and deployment (manual, ordered)
 
-`.github/workflows/telegram-deploy.yml` deploys on **every push to `main`** and
-on manual dispatch of `main`. It has no `pull_request` trigger, and the job
-refuses any other ref. Pushing this feature branch does not deploy Telegram;
-merging the workflow into `main` activates automatic deployment, including the
-merge that introduces it. There is deliberately no manual approval gate after
-selection of this automatic trigger, so `main` must remain reviewed/protected.
+`.github/workflows/telegram-migrate.yml` is **manual-dispatch only**. It requires
+the full exact reviewed commit SHA and approval through the protected
+`telegram-schema-migration` environment; it has no push or pull-request trigger.
+`.github/workflows/telegram-deploy.yml` is also manual-dispatch only, refuses
+every ref except `main`, and has no automatic push trigger. Merging a pull
+request therefore does **not** deploy Telegram or apply a schema change.
+
+The required release order is: migration dry-run, exact additive apply, clean
+local verification, then manual deployment and its post-push deployed
+verification. The two workflows share the `telegram-serverless-production`
+concurrency group so they cannot race. Deployment independently repeats the
+local schema check before reading runtime secrets or pushing; an unmigrated
+schema fails closed even if someone dispatches it out of order.
 
 Configure these Actions secret **names** (never paste their values into chat or
 source):
@@ -175,9 +182,16 @@ source):
 - `ADMIN_ID`: the canonical positive numeric Telegram user ID;
 - `ACCOUNT_ID_SECRET`: the random server-only HMAC key, at least 32 UTF-8 bytes.
 
-The job runs the backend and bot-entry regressions, installs exactly
+Only the migration job needs `CLI_ACCESS_TOKEN`; it receives no Turso/runtime
+secrets and cannot change `QUESTION_STORAGE`. Configure required reviewers on
+the `telegram-schema-migration` environment before using it. Apply also requires
+run-specific backup and staging references plus the exact change IDs copied from
+the reviewed dry-run. A `.tgcloud/remote` source snapshot is **not** a
+recoverable database backup.
+
+The deployment job runs the backend and bot-entry regressions, installs exactly
 `@tgcloud/cli@0.3.0` and `esbuild@0.25.0` outside the checkout, and rehearses the
-frontend and deployment against offline mocks. The frontend rehearsal reproduces
+migration, frontend, and deployment against offline mocks. The frontend rehearsal reproduces
 the three Pages 405s, checks diagnostic redaction, and verifies a successful
 retry. The real-CLI rehearsal uses a loopback mock and fake credentials to check
 static prepare/blob uploads, secret redaction, remote-module/schedule
@@ -209,15 +223,46 @@ static host's 405. The smoke test sends no token, initData, user ID, or answer
 and does not print response bodies. Copy the exact URL from the push/smoke log
 into BotFather as described in section 1.
 
-The workflow never uses `--force` and never runs `tgcloud migrate` or the manual
-SQL runbook. Schema changes remain a separate reviewed operation. **Before
-merging the Studio/schema revision into `main`, the reviewed additive migration
-for `telegram_sessions` and nullable attempt `marks`/`score` must have approved
-backup/staging evidence and an explicit production rollout decision.** Legacy
-attempt projections omit `marks`/`score`, but Studio's server-side session routes
-require `telegram_sessions`; the workflow will not create that table for you.
-Secret rotation or an intentional redeploy without a new commit can use manual
-dispatch of `main`.
+Neither workflow uses `--force`, `tgcloud migrate --yes`/`--safe`, or the manual
+SQL runbook. Deployment never applies a migration. The migration runner uses the
+pinned CLI's structured API, repeats the dry-run immediately before apply, and
+requires an exact allowlist of `good` additive changes whose IDs are in the
+reviewed Studio plan hard-coded in the runner. Any other target, warning, manual
+or undocumented change, destructive/type-changing operation, missing ID, extra
+ID, or stale ID stops the run. A clean local postflight is mandatory.
+
+For this Studio revision, the reviewed plan may contain only the additive
+`telegram_sessions` table (including its account/updated index as reported by the
+server) and nullable `telegram_attempts.marks`/`score` columns. Do not assume how
+the server groups a new table's index: copy the actual dry-run IDs. Anything else
+requires a new review. Legacy attempt projections omit `marks`/`score`, but
+Studio's server-side session routes require `telegram_sessions`.
+
+**Operator sequence:**
+
+1. Dispatch `telegram-migrate.yml` in `dry-run` mode with the full dispatched
+   commit SHA. Review the logged IDs/change metadata and the `schema.js` diff;
+   no apply request is made, and anything outside the reviewed additive set exits
+   nonzero. Obtain a recoverable database backup and staging evidence separately.
+2. Dispatch `apply` on the same SHA with those exact IDs and the backup/staging
+   run references. The runner fails before apply if evidence is absent or the
+   live plan differs. It then checks the local schema again and reads
+   `GET /migrate` for visibility. Until `schema.js` is pushed, that GET can show
+   the expected transitional diff against the old deployed schema; it is not yet
+   a clean deployed verification.
+3. Dispatch `verify` on the same SHA. It must report that the database matches
+   local `schema.js`. Do not dispatch deployment, uploads, imports, or other
+   release workflows until this passes.
+4. Dispatch `telegram-deploy.yml` on `main`. Its pre-push local verification must
+   pass, then its targeted code/static push runs. A following
+   `verify-deployed` step requires both the local comparison and `GET /migrate`
+   to be clean before the HTTP smoke test. The migration workflow also offers
+   `verify-deployed` for an independent post-push check.
+
+Secret rotation or an intentional redeploy without a new commit likewise uses
+manual dispatch of `main`, but only after schema verification. No step enables
+normalized question storage, imports the corpus, deletes data, or cuts over
+storage; those require separate explicit approval.
 
 `ADMIN_ID` gates question counts and the read-only admin overview.  It is not a
 browser-local admin login and does not delegate officer/sergeant/vice-commander
@@ -270,15 +315,18 @@ where available.  Raw SQL does not perform the typed boolean/JSON conversion tha
 table-bound `sdk/db` queries provide; the repository uses table-bound queries for
 those values.
 
-Code deployment and schema migration are separate commands:
+Code deployment and schema migration are separate operations. The approved
+Actions sequence in section 3 is the preferred rollout path. Local read-only
+checks use the same local-versus-deployed distinction:
 
 ```bash
-# Intentional deployment only; neither command is run by the test suite.
-npm run tg:push        # build dist + targeted `tgcloud push tgcloud dist`
-npm run tg:push:code   # optional targeted code-only push; static left untouched
-npm run tg:migrate     # separate review/apply of schema.js to SQLite
+npm run tg:migrate -- --local --dry-run  # review; after apply must show no changes
+npm run tg:push                          # only after clean verification
+npm run tg:migrate -- --dry-run          # after push: deployed GET status
 ```
 
+Do not use `--yes` or `--safe` in automation: the CLI can skip warning/manual
+changes without a failing exit. Use the exact-allowlist Actions runner for apply.
 The combined targeted push retains remote-only modules and schedules while
 updating the declared static bundle. A full `npx tgcloud push` makes the cloud
 mirror the local module set and can delete remote-only modules; noninteractive
@@ -424,6 +472,7 @@ For **HTTP 405**:
 ```bash
 npm run test:telegram
 npm run test:telegram-frontend  # requires the local esbuild dev dependency
+npm run test:telegram-migration # requires the local @tgcloud/cli dev dependency
 npm run test:telegram-deploy    # requires the local @tgcloud/cli dev dependency
 npm run build:telegram          # generates ignored backend/telegram/dist/
 node scripts/ci/check-bank.mjs
@@ -431,13 +480,15 @@ node scripts/turso/upload.mjs --dry-run
 npx -y esbuild frontend/src/*.ts --outdir=/tmp/tilexam-dist
 ```
 
-The deployment rehearsal uses the real CLI against a loopback mock and fake
-credentials in a temporary copy. It checks secret redaction, code-only static
-preservation, combined code+static prepare/blob uploads, remote-only
-module/schedule preservation, revision-conflict failure, and that no migration
-endpoint is called. It does not verify production behavior; the post-deploy
-smoke test in section 3 covers the live same-origin route without user
-credentials.
+The migration and deployment rehearsals use the real CLI against loopback mocks
+and fake credentials in a temporary copy. They check exact-allowlist/evidence
+gates, warning/destructive-change rejection, clean local postflight, distinct
+local/deployed verification, migration-before-push ordering, secret redaction,
+code-only static preservation, combined code+static prepare/blob uploads,
+remote-only module/schedule preservation, and revision-conflict failure. They
+also prove the CLI push itself makes no migration request after the explicit
+fake migration. They do not verify production behavior; the post-deploy smoke
+test in section 3 covers the live same-origin route without user credentials.
 
 The Telegram tests cover HMAC vectors, numeric ID distribution, increasing level
 thresholds, correct-answer-only XP, fail-closed answer grading, profile

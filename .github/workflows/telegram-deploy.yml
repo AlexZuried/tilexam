@@ -1,9 +1,9 @@
 name: Telegram Serverless deploy
 
-# Deploy the reviewed backend and same-origin static Mini App whenever main
-# changes. This workflow has no pull_request trigger and refuses manual
-# dispatches from other refs, so a PR branch cannot consume production secrets
-# or deploy itself.
+# Deploy the reviewed backend and same-origin static Mini App only on an
+# intentional manual dispatch of main, after the separate migration workflow
+# has passed local verification. There is no push or pull_request trigger, and
+# other refs are refused, so merging or a PR branch cannot deploy by itself.
 #
 # Required Actions secrets (values are never printed or committed):
 #   CLI_ACCESS_TOKEN     -> mapped to TGCLOUD_TOKEN for @tgcloud/cli
@@ -18,13 +18,12 @@ name: Telegram Serverless deploy
 # CLI token without rendering the token secret. The CLI and esbuild are pinned,
 # debug logging is disabled, and the API origin is fixed.
 # `push tgcloud dist` is targeted: code + static hosting change together while
-# remote-only modules and schedules are retained. No --force and no `tgcloud
-# migrate` (or other migration command) is used; schema changes always require
-# a separate reviewed operation.
+# remote-only modules and schedules are retained. No --force and no migration
+# apply command is used. Read-only local/deployed schema verification gates the
+# push and follows it; schema changes require the separate manual, approved
+# telegram-migrate.yml workflow and can never race this job (shared concurrency).
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -36,7 +35,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -69,9 +68,10 @@ jobs:
           CLI_INSTALL_DIR="$RUNNER_TEMP/tgcloud-cli"
           BUILD_INSTALL_DIR="$RUNNER_TEMP/telegram-build"
           CLI_BIN="$CLI_INSTALL_DIR/node_modules/@tgcloud/cli/bin/tgcloud.js"
+          CLI_DIR="$CLI_INSTALL_DIR/node_modules/@tgcloud/cli"
           ESBUILD_MODULE="$BUILD_INSTALL_DIR/node_modules/esbuild/lib/main.js"
           DEPLOY_PROJECT_DIR="$RUNNER_TEMP/telegram-project"
-          export CLI_INSTALL_DIR BUILD_INSTALL_DIR CLI_BIN ESBUILD_MODULE DEPLOY_PROJECT_DIR
+          export CLI_INSTALL_DIR BUILD_INSTALL_DIR CLI_BIN CLI_DIR ESBUILD_MODULE DEPLOY_PROJECT_DIR
           npm install --prefix "$CLI_INSTALL_DIR" --no-save --ignore-scripts \
             --no-audit --no-fund --loglevel=error @tgcloud/cli@0.3.0
           npm install --prefix "$BUILD_INSTALL_DIR" --no-save --ignore-scripts \
@@ -87,14 +87,25 @@ jobs:
           printf '%s\n' \
             "CLI_INSTALL_DIR=$CLI_INSTALL_DIR" \
             "CLI_BIN=$CLI_BIN" \
+            "CLI_DIR=$CLI_DIR" \
             "ESBUILD_MODULE=$ESBUILD_MODULE" \
             "DEPLOY_PROJECT_DIR=$DEPLOY_PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Rehearse deployment and frontend against offline mocks
+      - name: Rehearse migration, deployment, and frontend against offline mocks
         run: |
+          node scripts/ci/test-telegram-migration.mjs --cli-dir "$CLI_DIR"
           node scripts/ci/test-telegram-deploy.mjs --cli "$CLI_BIN"
           node scripts/ci/test-telegram-frontend.mjs --esbuild-module "$ESBUILD_MODULE"
           node scripts/ci/test-telegram-studio.mjs --esbuild-module "$ESBUILD_MODULE"
+
+      - name: Verify the migrated local schema before any deployment
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.CLI_ACCESS_TOKEN }}
+          TGCLOUD_ALLOW_LOOPBACK: ''
+        run: |
+          umask 077
+          node scripts/ci/migrate-telegram-schema.mjs \
+            --cli-dir "$CLI_DIR" --project-dir "$GITHUB_WORKSPACE/backend/telegram" --verify
 
       - name: Validate secrets and prepare an isolated runtime copy
         env:
@@ -146,6 +157,15 @@ jobs:
           umask 077
           cd "$DEPLOY_PROJECT_DIR"
           node "$CLI_BIN" push tgcloud dist
+
+      - name: Verify local and deployed schemas after the code push
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.CLI_ACCESS_TOKEN }}
+          TGCLOUD_ALLOW_LOOPBACK: ''
+        run: |
+          umask 077
+          node scripts/ci/migrate-telegram-schema.mjs \
+            --cli-dir "$CLI_DIR" --project-dir "$GITHUB_WORKSPACE/backend/telegram" --verify-deployed
 
       - name: Verify static hosting and API routing without user credentials
         env:

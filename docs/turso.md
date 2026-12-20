@@ -82,11 +82,13 @@ staging verification of all of the following:
 
 1. Run the normalized dual-write without delete/wipe cleanup and compare legacy
    versus normalized UIDs, ordering, filters, slim payloads, and marking rules.
-2. Review and apply the additive Serverless migration for `telegram_sessions`
-   and nullable `telegram_attempts.marks` / `score`. Legacy SQL projections and
-   writes omit those attempt columns; normalized code reads/writes snapshots for
-   idempotent replay. Studio's server-side session routes also require the
-   `telegram_sessions` table even while question storage remains legacy.
+2. Confirm the separately approved additive Serverless migration for
+   `telegram_sessions` and nullable `telegram_attempts.marks` / `score` has passed
+   local and deployed verification. Legacy SQL projections and writes omit those
+   attempt columns; normalized code reads/writes snapshots for idempotent replay.
+   Studio's server-side session routes also require the `telegram_sessions` table
+   even while question storage remains legacy. This verification does not itself
+   approve normalized import or cutover.
 3. Regenerate/check `frontend/marking-schemes.json` and the server module with
    `node scripts/turso/build_marking_schemes.mjs --check`. Exam defaults, paper
    defaults, and subject/question exceptions must match; XP rules do not change.
@@ -115,21 +117,25 @@ Fill `backend/telegram/tgcloud/lib/turso-config.js` locally with:
   account-ID candidates)
 
 The file is committed empty.  Follow the repository's local `skip-worktree`
-convention and never commit real values.  See `docs/telegram.md` §3 for the exact
-commands and the separate `npx tgcloud push tgcloud` / `npx tgcloud migrate` steps.
+convention and never commit real values. See `docs/telegram.md` §3 for the ordered
+migration/verification/deployment workflow and separate read-only CLI checks.
 
 The backend's `lib/turso.js` uses the SDK `fetch` and Turso's `/v2/pipeline`
 protocol.  It is not a browser client and has no npm dependency.
 
 ## 3. Serverless SQLite is not Turso
 
-Run the Serverless schema migration only after reviewing `schema.js` and choosing
-a staging/production maintenance window:
+Run the Serverless schema migration only after reviewing `schema.js`, obtaining a
+recoverable database backup and staging evidence, and choosing a maintenance
+window. Use the manual `telegram-migrate.yml` sequence in `docs/telegram.md` §3:
+dry-run, exact additive apply, clean local verification, then manual deployment
+and clean `GET /migrate` verification. Do not push first or use `--yes`/`--safe`
+in automation. Local read-only checks are:
 
 ```bash
 cd backend/telegram
-npx tgcloud push tgcloud  # targeted code only; retains remote-only modules
-npx tgcloud migrate       # built-in SQLite schema; separate, intentional operation
+npx tgcloud migrate --local --dry-run  # before apply and again after; clean after
+npx tgcloud migrate --dry-run          # deployed schema status after code push
 ```
 
 The new profile/attempt tables are additive on a fresh installation. Turso

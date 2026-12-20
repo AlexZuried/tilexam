@@ -1,9 +1,9 @@
 /* Telegram Serverless built-in SQLite schema.
  *
- * Questions remain in Turso.  This database is the canonical store for
- * Telegram profiles and progress.  Deploy code with `npx tgcloud push tgcloud`, then
- * review/apply these additive tables with `npx tgcloud migrate`; pushing code
- * never migrates the database.
+ * Questions remain in Turso. This database is the canonical store for Telegram
+ * profiles and progress. Review/apply additive changes with the approved
+ * migration workflow and verify the local schema before a targeted code push;
+ * pushing code never migrates the database.
  *
  * There are deliberately no foreign keys: Serverless runs with foreign keys
  * disabled.  Endpoints enforce the accountId relationship in application code.

@@ -2,6 +2,8 @@
 /* Offline rehearsal for the Telegram Actions deployment.
  * Uses the real CLI against a loopback mock, fake credentials, and a temporary
  * project copy. It never contacts Telegram, Turso, or a production database.
+ * The release rehearsal applies only a fake additive plan to the loopback mock,
+ * verifies local/deployed schema gates, and proves push itself never migrates.
  *
  * Run after installing @tgcloud/cli@0.3.0:
  *   node scripts/ci/test-telegram-deploy.mjs --cli /path/to/tgcloud.js
@@ -33,6 +35,11 @@ if (!fs.existsSync(CLI)) {
 }
 const cliPackage = JSON.parse(fs.readFileSync(path.resolve(path.dirname(CLI), '..', 'package.json'), 'utf8'));
 assert.equal(cliPackage.version, '0.3.0', 'This rehearsal is pinned to @tgcloud/cli@0.3.0');
+const CLI_DIR = path.resolve(path.dirname(CLI), '..');
+const MIGRATE = path.join(ROOT, 'scripts', 'ci', 'migrate-telegram-schema.mjs');
+const MIGRATION_TABLE = Object.freeze({ kind: 'create_table', table: 'telegram_sessions', status: 'good' });
+const MIGRATION_TABLE_ID = 'create_table:telegram_sessions';
+const MIGRATION_UNDOCUMENTED_TABLE = Object.freeze({ kind: 'undocumented_table', table: 'telegram_sessions', status: 'undocumented' });
 
 const FAKE = Object.freeze({
   TGCLOUD_TOKEN: 'app123:offline_test_token',
@@ -122,7 +129,10 @@ async function startMock() {
     staticPrepares: [],
     staticUploads: [],
     preparedStatic: null,
-    mismatch: false
+    mismatch: false,
+    localChanges: [],
+    deployedChanges: [],
+    migrationApplies: []
   };
 
   const server = http.createServer(async (req, res) => {
@@ -143,7 +153,7 @@ async function startMock() {
       }
     }
 
-    state.requests.push({ method: req.method, path: url.pathname });
+    state.requests.push({ method: req.method, path: url.pathname, body });
     const reply = (status, payload) => {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));
@@ -207,6 +217,24 @@ async function startMock() {
       ok({ in_sync: true, queue: { pending: 0, running: 0 }, schedules: {} });
       return;
     }
+    if (url.pathname === '/app123/manage/migrate') {
+      if (req.method === 'GET') {
+        ok({ db_changes: state.deployedChanges });
+        return;
+      }
+      if (req.method === 'POST' && body?.dry_run) {
+        ok({ db_changes: state.localChanges });
+        return;
+      }
+      if (req.method === 'POST' && Array.isArray(body?.apply)) {
+        state.migrationApplies.push(body);
+        state.localChanges = [];
+        // Applying a local schema does not update the deployed schema snapshot.
+        state.deployedChanges = [MIGRATION_UNDOCUMENTED_TABLE];
+        ok({ applied: body.apply });
+        return;
+      }
+    }
     if (req.method === 'POST' && url.pathname === '/app123/manage/deploy') {
       state.deployBodies.push(body);
       if (state.mismatch) {
@@ -238,6 +266,7 @@ async function startMock() {
           config: state.preparedStatic.config
         };
       }
+      state.deployedChanges = [];
       state.revision++;
       ok({
         revision: state.revision,
@@ -327,17 +356,59 @@ try {
     assertRedacted(result, `tgcloud ${args.join(' ')}`);
     return result;
   };
+  const runMigration = async args => {
+    const result = await runProcess(process.execPath, [
+      MIGRATE, '--cli-dir', CLI_DIR, '--project-dir', projectDir, ...args
+    ], {
+      cwd: ROOT,
+      env: {
+        ...env,
+        TGCLOUD_ALLOW_LOOPBACK: '1',
+        MIGRATION_BACKUP_REFERENCE: 'offline-reviewed-backup',
+        MIGRATION_STAGING_REFERENCE: 'offline-reviewed-staging'
+      }
+    });
+    assertRedacted(result, `migration ${args.join(' ')}`);
+    assert.equal((result.stdout + result.stderr).includes('offline-reviewed-backup'), false);
+    assert.equal((result.stdout + result.stderr).includes('offline-reviewed-staging'), false);
+    return result;
+  };
+  const migrationCount = () => mock.state.requests.filter(request => request.path.includes('/migrate')).length;
+  const assertMigrationSuccess = (result, label) => {
+    assert.equal(result.code, 0, `${label}: ${result.stdout}${result.stderr}`);
+  };
 
   const messagePath = path.join(projectDir, 'tgcloud', 'handlers', 'message.js');
   const beforeFetch = [fs.readFileSync(configPath, 'utf8'), fs.readFileSync(messagePath, 'utf8')];
+
+  // Release order is migration -> local verification -> other deployment work.
+  mock.state.localChanges = [MIGRATION_TABLE];
+  mock.state.deployedChanges = [MIGRATION_TABLE];
+  const pending = await runMigration(['--verify']);
+  assert.notEqual(pending.code, 0, 'deployment verification accepted an unmigrated schema');
+  assert.equal(mock.state.deployBodies.length, 0);
+  const dryRun = await runMigration(['--dry-run']);
+  assertMigrationSuccess(dryRun, 'migration dry-run');
+  assert.equal(mock.state.migrationApplies.length, 0, 'dry-run applied a change');
+  const migrated = await runMigration(['--apply', '--allow', MIGRATION_TABLE_ID]);
+  assertMigrationSuccess(migrated, 'exact additive migration');
+  assert.equal(mock.state.migrationApplies.length, 1);
+  assert.deepEqual(mock.state.migrationApplies[0].apply, [MIGRATION_TABLE_ID]);
+  const localVerified = await runMigration(['--verify']);
+  assertMigrationSuccess(localVerified, 'pre-deploy local schema verification');
+
   const fetched = await runCli(['fetch']);
   assertSuccess(fetched, 'fetch');
   assert.deepEqual([fs.readFileSync(configPath, 'utf8'), fs.readFileSync(messagePath, 'utf8')], beforeFetch, 'fetch changed working files');
 
   const status = await runCli(['status']);
   assertSuccess(status, 'status');
+  const beforePushMigrationCalls = migrationCount();
   const pushed = await runCli(['push', 'tgcloud']);
   assertSuccess(pushed, 'targeted push');
+  assert.equal(migrationCount(), beforePushMigrationCalls, 'push itself attempted a migration');
+  const deployedVerified = await runMigration(['--verify-deployed']);
+  assertMigrationSuccess(deployedVerified, 'post-push deployed schema verification');
 
   assert.equal(mock.state.deployBodies.length, 1);
   const deploy = mock.state.deployBodies[0];
@@ -357,7 +428,7 @@ try {
   }
   assert.ok(sentConfig.includes(EXPECTED_MINI_APP_URL), 'deploy omitted the same-origin Mini App URL');
   assert.equal(JSON.stringify(deploy).includes(FAKE.TGCLOUD_TOKEN), false, 'CLI token appeared in the deploy body');
-  assert.equal(mock.state.requests.some(request => request.path.includes('/migrate')), false, 'push attempted a migration');
+  assert.equal(mock.state.migrationApplies.length, 1, 'push applied an additional migration');
 
   // The production workflow targets code + dist together. Exercise the real
   // static prepare/blob endpoints and verify that remote-only modules survive.
@@ -367,8 +438,10 @@ try {
   fs.writeFileSync(path.join(staticDir, 'dist', 'tg-app.js'), '// offline app v2\n');
   const refetchedForStatic = await runCli(['fetch']);
   assertSuccess(refetchedForStatic, 'fetch before combined push');
+  const beforeCombinedMigrationCalls = migrationCount();
   const combined = await runCli(['push', 'tgcloud', 'dist']);
   assertSuccess(combined, 'combined code + static push');
+  assert.equal(migrationCount(), beforeCombinedMigrationCalls, 'combined push attempted a migration');
   assert.equal(mock.state.deployBodies.length, 2);
   const combinedDeploy = mock.state.deployBodies[1];
   assert.equal(combinedDeploy.expected_revision, 42, 'combined push did not use the fetched revision');
@@ -387,7 +460,7 @@ try {
   assert.equal(mock.state.modules['handlers/remote_only'], 'export default function remoteOnly() {}\n');
   assert.equal(mock.state.modules['tasks/remote_task'], 'export default function remoteTask() {}\n');
   assert.equal(JSON.stringify(combinedDeploy).includes(FAKE.TGCLOUD_TOKEN), false);
-  assert.equal(mock.state.requests.some(request => request.path.includes('/migrate')), false);
+  assert.equal(mock.state.migrationApplies.length, 1, 'combined push applied an additional migration');
 
   // A revision conflict must fail closed rather than retrying unconditionally.
   const beforeConflict = mock.state.deployBodies.length;
@@ -395,12 +468,13 @@ try {
   assertSuccess(refetched, 'fetch before revision conflict');
   fs.appendFileSync(path.join(projectDir, 'tgcloud', 'lib', 'answers.js'), '\n// offline revision-conflict rehearsal\n');
   mock.state.mismatch = true;
+  const beforeConflictMigrationCalls = migrationCount();
   const conflict = await runCli(['push', 'tgcloud']);
   assert.notEqual(conflict.code, 0, 'revision conflict unexpectedly deployed');
   assert.equal(mock.state.deployBodies.length, beforeConflict + 1, 'revision conflict was retried');
-  assert.equal(mock.state.requests.some(request => request.path.includes('/migrate')), false);
+  assert.equal(migrationCount(), beforeConflictMigrationCalls, 'conflicting push attempted a migration');
 
-  console.log('Telegram deploy offline rehearsal passed: secrets redacted, code + static upload verified, remote-only modules/schedules preserved, revision conflicts fail closed, no migration called.');
+  console.log('Telegram deploy offline rehearsal passed: migration preceded deployment, local/deployed verification passed, secrets stayed redacted, code + static upload preserved remote state, conflicts failed closed, and push itself never migrated.');
 } finally {
   if (mock) {
     await new Promise(resolve => {

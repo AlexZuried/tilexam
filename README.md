@@ -81,16 +81,17 @@ plain browser shows a lock screen and performs zero endpoint calls.
   hosting/API-routing error; rerunning migration does not fix it.
 - Setup: fill `backend/telegram/tgcloud/lib/turso-config.js` locally
   (`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `ADMIN_ID`, a random
-  `ACCOUNT_ID_SECRET`, and the public Telegram `MINI_APP_URL`), keep secrets out
-  of git with `git update-index --skip-worktree`, then intentionally run
-  `npm run tg:push` (build + targeted code/static deployment). Set the exact
-  printed URL in **BotFather** as well as `MINI_APP_URL`; this menu update is
-  required for the existing bot menu. Review/apply the schema separately with
-  `npm run tg:migrate`. Alternatively, `.github/workflows/telegram-deploy.yml`
-  deploys automatically on `main`, derives the public app URL from
-  `CLI_ACCESS_TOKEN`, and smoke-tests API routing without user credentials. Bot
-  commands: `/start`, `/practice`, `/id`, `/stats` (counts, admin only). Full
-  walkthrough and 405 runbook: `docs/telegram.md`; future member-number/RBAC
+  `ACCOUNT_ID_SECRET`, and the public Telegram `MINI_APP_URL`), and keep secrets
+  out of git with `git update-index --skip-worktree`. First run the manual
+  `telegram-migrate.yml` dry-run/exact-apply/local-verify sequence with reviewed
+  backup/staging evidence; only then run `npm run tg:push` or manually dispatch
+  `telegram-deploy.yml` on `main`. Merging/pushing does not migrate or deploy.
+  Deployment derives the public app URL from `CLI_ACCESS_TOKEN`, rechecks the
+  local schema before push and `GET /migrate` afterward, and smoke-tests API
+  routing without user credentials. Set the exact printed URL in **BotFather**
+  as well as `MINI_APP_URL`; this menu update is required for the existing bot
+  menu. Bot commands: `/start`, `/practice`, `/id`, `/stats` (counts, admin only).
+  Full walkthrough and 405 runbook: `docs/telegram.md`; future member-number/RBAC
   design: `ideas.md`.
 
 ## The question pipeline
