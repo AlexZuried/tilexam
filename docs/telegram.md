@@ -210,8 +210,13 @@ and does not print response bodies. Copy the exact URL from the push/smoke log
 into BotFather as described in section 1.
 
 The workflow never uses `--force` and never runs `tgcloud migrate` or the manual
-SQL runbook. Schema changes remain a separate reviewed operation. Secret
-rotation or an intentional redeploy without a new commit can use manual
+SQL runbook. Schema changes remain a separate reviewed operation. **Before
+merging the Studio/schema revision into `main`, the reviewed additive migration
+for `telegram_sessions` and nullable attempt `marks`/`score` must have approved
+backup/staging evidence and an explicit production rollout decision.** Legacy
+attempt projections omit `marks`/`score`, but Studio's server-side session routes
+require `telegram_sessions`; the workflow will not create that table for you.
+Secret rotation or an intentional redeploy without a new commit can use manual
 dispatch of `main`.
 
 `ADMIN_ID` gates question counts and the read-only admin overview.  It is not a

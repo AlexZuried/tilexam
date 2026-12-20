@@ -217,7 +217,7 @@ export function adminProfileView(row) {
 }
 
 export async function profilePayload(row, tgUser) {
-  const recentRows = await db.select().from(telegramAttempts)
+  const recentRows = await db.select(attemptProjection(false)).from(telegramAttempts)
     .where(eq(telegramAttempts.accountId, row.accountId))
     .orderBy(desc(telegramAttempts.createdAt)).limit(8).all();
   return {
@@ -258,6 +258,30 @@ function streakAfter(previous, now) {
   };
 }
 
+/* No-projection SDK selects generate SELECT *. Keep the nullable normalized
+ * snapshots out of legacy SQL so a rolling deploy works before migration. */
+export function attemptProjection(includeMarking = QUESTION_STORAGE === 'normalized') {
+  const projection = {
+    id: telegramAttempts.id,
+    accountId: telegramAttempts.accountId,
+    questionUid: telegramAttempts.questionUid,
+    answer: telegramAttempts.answer,
+    correct: telegramAttempts.correct,
+    gradingMode: telegramAttempts.gradingMode,
+    correctLabels: telegramAttempts.correctLabels,
+    answerInferred: telegramAttempts.answerInferred,
+    answerText: telegramAttempts.answerText,
+    xpAwarded: telegramAttempts.xpAwarded,
+    mode: telegramAttempts.mode,
+    createdAt: telegramAttempts.createdAt
+  };
+  if (includeMarking) {
+    projection.marks = telegramAttempts.marks;
+    projection.score = telegramAttempts.score;
+  }
+  return projection;
+}
+
 function attemptView(row) {
   const view = {
     id: row.id,
@@ -279,7 +303,7 @@ function attemptView(row) {
  * This makes retries independent of later question edits or deletion. */
 export async function replayAttempt(profile, tgUser, input, options = {}) {
   const attemptId = String(input.attemptId || '');
-  const existing = await db.select().from(telegramAttempts)
+  const existing = await db.select(attemptProjection()).from(telegramAttempts)
     .where(eq(telegramAttempts.id, attemptId)).get();
   if (!existing) return null;
   if (Number(existing.accountId) !== Number(profile.accountId) || existing.questionUid !== input.questionUid) {

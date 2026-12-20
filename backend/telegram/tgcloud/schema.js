@@ -78,8 +78,8 @@ export const telegramSessions = table('telegram_sessions', {
 /* One row per submitted answer. The client supplies a random attemptId so
  * retries are idempotent; correctness, marking, score, and XP are calculated
  * by the backend. marks/score are nullable for pre-normalized historical rows.
- * Code references them only in normalized mode, after the reviewed additive
- * migration; legacy deployments therefore remain rolling-deploy compatible. */
+ * Legacy projections and writes omit them until the reviewed additive migration;
+ * normalized replay/restoration includes them only after that migration. */
 export const telegramAttempts = table('telegram_attempts', {
   id: text('id').primaryKey(),
   accountId: integer('account_id').notNull(),

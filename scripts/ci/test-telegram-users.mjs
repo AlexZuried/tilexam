@@ -30,7 +30,12 @@ function matches(row, condition) {
 const clone = row => row == null ? row : ({ ...row });
 class Select {
   constructor(projection) { this.projection = projection; }
-  from(table) { this.table = table; return this; }
+  from(table) {
+    if (table.name === 'telegram_attempts' && !this.projection) {
+      throw new Error('Attempt reads must use an explicit legacy/normalized projection');
+    }
+    this.table = table; return this;
+  }
   where(condition) { this.condition = condition; return this; }
   orderBy(order) { this.order = order; return this; }
   limit(n) { this.limitN = n; return this; }
@@ -181,6 +186,10 @@ async function load(filename) {
 const usersModule = await load(path.join(BACKEND, 'lib', 'users.js'));
 await usersModule.evaluate();
 const users = usersModule.namespace;
+const legacyAttemptProjection = users.attemptProjection();
+assert.equal('marks' in legacyAttemptProjection, false, 'legacy projection selected unmigrated marks');
+assert.equal('score' in legacyAttemptProjection, false, 'legacy projection selected unmigrated score');
+assert.equal('marks' in users.attemptProjection(false), false);
 const telegramUser = { id: 123456, first_name: 'Ada', last_name: 'Lovelace', username: 'ada' };
 const profile = await users.ensureTelegramProfile(telegramUser, { id: 777 });
 assert.ok(Number.isInteger(profile.accountId));
@@ -389,6 +398,10 @@ assert.equal(batchReplay.progress.xp, batchResult.progress.xp);
 // Normalized single-answer grading restores slim type + the exact NEET
 // subject/question marking exception, then replays its immutable score snapshot.
 cache.get('config').namespace.setQuestionStorage('normalized');
+const normalizedAttemptProjection = users.attemptProjection();
+assert.ok(normalizedAttemptProjection.marks && normalizedAttemptProjection.score,
+  'normalized replay projection omitted marking snapshots');
+assert.equal('marks' in users.attemptProjection(false), false, 'profile projection selected unnecessary snapshots');
 const normalizedUid = 'neet/neet-2020-phase-1/s28BcYqNxliI1TaJMc1kiue8qv9';
 endpointMetadata.set(normalizedUid, { exam: 'NEET', paperId: 'neet-2020-phase-1', subject: 'Chemistry', type: 'mcq' });
 endpointQuestions.set(normalizedUid, { id: 's28BcYqNxliI1TaJMc1kiue8qv9', question: { options: [
@@ -452,6 +465,7 @@ assert.equal(normalizedBatchReplay.readRoundTrips, 0);
 assert.equal(queryLog.length, normalizedBatchReplayQueries);
 assert.deepEqual(Array.from(normalizedBatchReplay.attempts, item => item.attempt.score), [4, 4]);
 cache.get('config').namespace.setQuestionStorage('legacy');
+assert.equal('marks' in users.attemptProjection(), false, 'legacy mode did not restore its safe projection');
 
 const feedModule = await load(path.join(BACKEND, 'endpoints', 'getQuestions.js'));
 await feedModule.evaluate();

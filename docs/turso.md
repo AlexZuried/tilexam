@@ -83,8 +83,10 @@ staging verification of all of the following:
 1. Run the normalized dual-write without delete/wipe cleanup and compare legacy
    versus normalized UIDs, ordering, filters, slim payloads, and marking rules.
 2. Review and apply the additive Serverless migration for `telegram_sessions`
-   and nullable `telegram_attempts.marks` / `score`. Legacy code does not reference
-   those attempt columns; normalized code snapshots them for idempotent replay.
+   and nullable `telegram_attempts.marks` / `score`. Legacy SQL projections and
+   writes omit those attempt columns; normalized code reads/writes snapshots for
+   idempotent replay. Studio's server-side session routes also require the
+   `telegram_sessions` table even while question storage remains legacy.
 3. Regenerate/check `frontend/marking-schemes.json` and the server module with
    `node scripts/turso/build_marking_schemes.mjs --check`. Exam defaults, paper
    defaults, and subject/question exceptions must match; XP rules do not change.

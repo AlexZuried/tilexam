@@ -9,7 +9,7 @@ import { configured } from '../lib/turso.js';
 import { normalizeAnswer } from '../lib/answers.js';
 import { rawQuestionsByUids } from '../lib/question-store.js';
 import { validMarks } from '../lib/marking.js';
-import { ensureTelegramProfile, requireTelegramUser } from '../lib/users.js';
+import { attemptProjection, ensureTelegramProfile, requireTelegramUser } from '../lib/users.js';
 
 export default async function (input, ctx) {
   const { user, chat } = requireTelegramUser(ctx);
@@ -19,7 +19,7 @@ export default async function (input, ctx) {
   }
   const questionUids = Array.from(new Set(uids));
   const profile = await ensureTelegramProfile(user, chat);
-  const rows = await db.select().from(telegramAttempts)
+  const rows = await db.select(attemptProjection()).from(telegramAttempts)
     .where(and(
       eq(telegramAttempts.accountId, profile.accountId),
       inArray(telegramAttempts.questionUid, questionUids)
