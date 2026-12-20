@@ -1,0 +1,54 @@
+name: Turso read-only audit
+
+# Manual only. Uses the existing secret NAMES; never lists or prints values.
+# The script accepts only internally generated SELECT/EXPLAIN QUERY PLAN SELECT
+# statements and suppresses question text, solutions, credentials, and user rows.
+
+on:
+  workflow_dispatch:
+    inputs:
+      exam:
+        description: "Exam used for the measured 10+1 metadata/page query"
+        type: string
+        default: "JEE Main"
+      subject:
+        description: "Subject used for the measured page query"
+        type: string
+        default: "Physics"
+      chapter:
+        description: "Optional exact legacy chapter slug (normalized key in catalog)"
+        type: string
+        required: false
+        default: ""
+      sample_limit:
+        description: "Sanitized metadata samples per question table (1–5)"
+        type: string
+        default: "3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: turso-read-only-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+      - name: Measure schema, counts, logical bytes, samples, and plans
+        env:
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          AUDIT_EXAM: ${{ inputs.exam }}
+          AUDIT_SUBJECT: ${{ inputs.subject }}
+          AUDIT_CHAPTER: ${{ inputs.chapter }}
+          AUDIT_SAMPLE_LIMIT: ${{ inputs.sample_limit }}
+        run: node scripts/turso/audit_remote.mjs

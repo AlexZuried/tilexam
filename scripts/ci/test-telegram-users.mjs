@@ -12,7 +12,7 @@ const column = key => ({ key });
 const table = (name, keys) => ({ name, ...Object.fromEntries(keys.map(key => [key, column(key)])) });
 const schema = {
   telegramProfiles: table('telegram_profiles', ['accountId','tgId','chatId','username','displayName','role','memberNumber','memberNumberStatus','memberNumberRequestedAt','memberNumberReviewedAt','memberNumberReviewedBy','xp','level','attemptCount','correctCount','currentStreak','longestStreak','lastActiveDay','createdAt','updatedAt','lastSeenAt']),
-  telegramAttempts: table('telegram_attempts', ['id','accountId','questionUid','answer','correct','gradingMode','correctLabels','answerInferred','answerText','xpAwarded','mode','createdAt'])
+  telegramAttempts: table('telegram_attempts', ['id','accountId','questionUid','answer','correct','gradingMode','correctLabels','answerInferred','answerText','xpAwarded','marks','score','mode','createdAt'])
 };
 const ops = {
   eq: (col, value) => ({ op: 'eq', col, value }),
@@ -100,6 +100,8 @@ const db = {
   }
 };
 const endpointQuestions = new Map();
+const endpointMetadata = new Map();
+const queryLog = [];
 const feedQuestions = Array.from({ length: 10 }, (_, index) => ({
   uid: 'feed/q' + (index + 1), exam: 'JEE Main', year: 2026, paper_id: 'paper', paper_title: 'Paper',
   subject: 'Physics', number: index + 1, chapter: 'Units', type: 'mcq', difficulty: 'easy',
@@ -125,9 +127,18 @@ const turso = {
     throw new Error('Unexpected Turso pipeline query: ' + sql);
   }),
   query: async (sql, args) => {
+    queryLog.push({ sql, args: args.slice() });
     if (sql.startsWith('SELECT data, type FROM questions WHERE uid = ?')) {
       const raw = endpointQuestions.get(args[0]);
       return { rows: raw ? [[JSON.stringify(raw), raw.type || null]] : [] };
+    }
+    if (sql.startsWith('SELECT uid, data, type, exam, paper_id, subject FROM questions WHERE uid IN') ||
+        sql.startsWith('SELECT uid, payload, type, exam, paper_id, subject FROM catalog_questions WHERE uid IN')) {
+      return { rows: args.filter(uid => endpointQuestions.has(uid)).map(uid => {
+        const raw = endpointQuestions.get(uid);
+        const metadata = endpointMetadata.get(uid) || { exam: 'JEE Main', paperId: 'paper', subject: 'Physics', type: raw.type || 'mcq' };
+        return [uid, JSON.stringify(raw), metadata.type || raw.type || null, metadata.exam, metadata.paperId, metadata.subject];
+      }) };
     }
     if (sql.startsWith('SELECT uid, data, type FROM questions WHERE uid IN')) {
       return { rows: args.filter(uid => endpointQuestions.has(uid)).map(uid => {
@@ -149,7 +160,7 @@ function synthetic(identifier, source) {
 synthetic('sdk', `export const db = globalThis.__db; export class EndpointError extends Error { constructor(message, parameters) { super(message); this.parameters = parameters; } }`);
 synthetic('sdk/db', `export const eq=globalThis.__ops.eq; export const and=globalThis.__ops.and; export const desc=globalThis.__ops.desc; export const inArray=globalThis.__ops.inArray;`);
 synthetic('schema', `export const telegramProfiles=globalThis.__schema.telegramProfiles; export const telegramAttempts=globalThis.__schema.telegramAttempts;`);
-synthetic('config', `export const ACCOUNT_ID_SECRET='12345678901234567890123456789012'; export const ADMIN_ID='999'; export function isAdmin(user) { return String(user && user.id) === ADMIN_ID; }`);
+synthetic('config', `export const ACCOUNT_ID_SECRET='12345678901234567890123456789012'; export const ADMIN_ID='999'; export let QUESTION_STORAGE='legacy'; export function setQuestionStorage(value) { QUESTION_STORAGE=value; } export function isAdmin(user) { return String(user && user.id) === ADMIN_ID; }`);
 synthetic('turso', `export const configured=globalThis.__turso.configured; export const query=globalThis.__turso.query; export const pipeline=globalThis.__turso.pipeline; export const q=globalThis.__turso.q;`);
 async function load(filename) {
   if (cache.has(filename)) return cache.get(filename);
@@ -342,6 +353,105 @@ assert.deepEqual(Array.from(restoredMcq.correctLabels), ['B']);
 assert.equal(restoredMcq.answerText, endpointResult.answerText);
 const restoredInteger = restored.attempts.find(attempt => attempt.questionUid === integerUid);
 assert.equal(restoredInteger.answer.value, '42');
+
+// Real batch endpoint + real profile/attempt repository: one Turso key read,
+// server grading, idempotent replay, and one final profile assembly.
+const batchMcq = 'endpoint/batch-mcq';
+const batchInteger = 'endpoint/batch-integer';
+endpointQuestions.set(batchMcq, { type: 'mcq', question: { options: [
+  { label: 'A', text: ['Right'], correct: true }, { label: 'B', text: ['Wrong'], correct: false }
+] }, solution: { answer: { correct_options: ['A'], text: ['A'] } } });
+endpointQuestions.set(batchInteger, { type: 'integer', solution: { answer: { text: ['Correct answer is 42'] } } });
+const batchModule = await load(path.join(BACKEND, 'endpoints', 'recordAttempts.js'));
+await batchModule.evaluate();
+const batchRecord = batchModule.namespace.default;
+const batchInput = { attempts: [
+  { attemptId: 'batch_0001', questionUid: batchMcq, mode: 'practice', answer: { type: 'choice', values: ['A'] } },
+  { attemptId: 'batch_0002', questionUid: batchInteger, mode: 'practice', answer: { type: 'integer', value: '42' } }
+] };
+const beforeBatch = await users.ensureTelegramProfile(telegramUser, null);
+const beforeBatchQueries = queryLog.length;
+const batchResult = await batchRecord(batchInput, ctx);
+assert.equal(batchResult.attempts.length, 2);
+assert.equal(batchResult.attempts.every(attempt => attempt.attempt.correct && attempt.attempt.gradingMode === 'server'), true);
+assert.equal(batchResult.readRoundTrips, 1);
+assert.equal(queryLog.length - beforeBatchQueries, 1, 'batch did not use exactly one Turso query');
+assert.equal(batchResult.progress.attempts, beforeBatch.attemptCount + 2);
+assert.equal(batchResult.progress.xp, beforeBatch.xp + 20);
+const beforeReplayQueries = queryLog.length;
+const batchReplay = await batchRecord(batchInput, ctx);
+assert.equal(batchReplay.attempts.every(attempt => attempt.duplicate), true);
+assert.equal(batchReplay.readRoundTrips, 0);
+assert.equal(queryLog.length, beforeReplayQueries, 'idempotent batch replay re-read question keys');
+assert.equal(batchReplay.progress.attempts, batchResult.progress.attempts);
+assert.equal(batchReplay.progress.xp, batchResult.progress.xp);
+
+// Normalized single-answer grading restores slim type + the exact NEET
+// subject/question marking exception, then replays its immutable score snapshot.
+cache.get('config').namespace.setQuestionStorage('normalized');
+const normalizedUid = 'neet/neet-2020-phase-1/s28BcYqNxliI1TaJMc1kiue8qv9';
+endpointMetadata.set(normalizedUid, { exam: 'NEET', paperId: 'neet-2020-phase-1', subject: 'Chemistry', type: 'mcq' });
+endpointQuestions.set(normalizedUid, { id: 's28BcYqNxliI1TaJMc1kiue8qv9', question: { options: [
+  { label: 'A', text: ['Right'], correct: true }, { label: 'B', text: ['Wrong'], correct: false }
+] }, solution: { answer: { correct_options: ['A'], text: ['A'] } } });
+const normalizedInput = { attemptId: 'normalized_0001', questionUid: normalizedUid, mode: 'practice', answer: { type: 'choice', values: ['B'] } };
+const normalizedResult = await record(normalizedInput, ctx);
+assert.equal(normalizedResult.attempt.correct, false);
+assert.deepEqual(Array.from(normalizedResult.attempt.marks), [4, -1.33]);
+assert.equal(normalizedResult.attempt.score, -1.33);
+assert.equal(normalizedResult.attempt.xpAwarded, 0);
+assert.ok(queryLog.at(-1).sql.startsWith('SELECT uid, payload, type, exam, paper_id, subject FROM catalog_questions'));
+const normalizedReplayQueries = queryLog.length;
+endpointQuestions.delete(normalizedUid);
+const normalizedReplay = await record(normalizedInput, ctx);
+assert.equal(normalizedReplay.duplicate, true);
+assert.deepEqual(Array.from(normalizedReplay.attempt.marks), [4, -1.33]);
+assert.equal(normalizedReplay.attempt.score, -1.33);
+assert.equal(queryLog.length, normalizedReplayQueries, 'normalized replay re-read a deleted slim row');
+
+// A pre-snapshot attempt still restores its key through the normalized store.
+const oldNormalizedUid = 'neet/neet-2020-phase-1/old-question';
+endpointMetadata.set(oldNormalizedUid, { exam: 'NEET', paperId: 'neet-2020-phase-1', subject: 'Chemistry', type: 'mcq' });
+endpointQuestions.set(oldNormalizedUid, { id: 'old-question', question: { options: [
+  { label: 'A', text: ['Right'], correct: true }, { label: 'B', text: ['Wrong'], correct: false }
+] }, solution: { answer: { correct_options: ['A'], text: ['A'] } } });
+tables.telegram_attempts.push({ id: 'normalized_old1', accountId: originalId, questionUid: oldNormalizedUid,
+  answer: { type: 'choice', values: ['A'] }, correct: true, gradingMode: 'server', correctLabels: null,
+  answerInferred: null, answerText: null, xpAwarded: 0, mode: 'practice', createdAt: 1 });
+const oldNormalizedRestore = await attemptsModule.namespace.default({ questionUids: [oldNormalizedUid] }, ctx);
+assert.deepEqual(Array.from(oldNormalizedRestore.attempts[0].correctLabels), ['A']);
+assert.ok(queryLog.at(-1).sql.startsWith('SELECT uid, payload, type, exam, paper_id, subject FROM catalog_questions'));
+tables.telegram_attempts.pop();
+
+// Normalized batches use one catalog query and preserve both a question
+// exception and a paper default that differs from the JEE Advanced exam default.
+endpointQuestions.set(normalizedUid, { id: 's28BcYqNxliI1TaJMc1kiue8qv9', question: { options: [
+  { label: 'A', text: ['Right'], correct: true }, { label: 'B', text: ['Wrong'], correct: false }
+] }, solution: { answer: { correct_options: ['A'], text: ['A'] } } });
+const normalizedJeeUid = 'jee-advanced/iit-jee-1978/normalized-jee';
+endpointMetadata.set(normalizedJeeUid, { exam: 'JEE Advanced', paperId: 'iit-jee-1978', subject: 'Physics', type: 'mcq' });
+endpointQuestions.set(normalizedJeeUid, { id: 'normalized-jee', question: { options: [
+  { label: 'A', text: ['Right'], correct: true }, { label: 'B', text: ['Wrong'], correct: false }
+] }, solution: { answer: { correct_options: ['A'], text: ['A'] } } });
+const normalizedBatchInput = { attempts: [
+  { attemptId: 'normalized_batch_1', questionUid: normalizedUid, mode: 'practice', answer: { type: 'choice', values: ['A'] } },
+  { attemptId: 'normalized_batch_2', questionUid: normalizedJeeUid, mode: 'practice', answer: { type: 'choice', values: ['A'] } }
+] };
+const normalizedBatchQueries = queryLog.length;
+const normalizedBatch = await batchRecord(normalizedBatchInput, ctx);
+assert.equal(normalizedBatch.readRoundTrips, 1);
+assert.equal(queryLog.length - normalizedBatchQueries, 1);
+assert.ok(queryLog.at(-1).sql.startsWith('SELECT uid, payload, type, exam, paper_id, subject FROM catalog_questions'));
+assert.deepEqual(Array.from(normalizedBatch.attempts[0].attempt.marks), [4, -1.33]);
+assert.deepEqual(Array.from(normalizedBatch.attempts[1].attempt.marks), [4, 0]);
+assert.deepEqual(Array.from(normalizedBatch.attempts, item => item.attempt.score), [4, 4]);
+const normalizedBatchReplayQueries = queryLog.length;
+endpointQuestions.delete(normalizedUid); endpointQuestions.delete(normalizedJeeUid);
+const normalizedBatchReplay = await batchRecord(normalizedBatchInput, ctx);
+assert.equal(normalizedBatchReplay.readRoundTrips, 0);
+assert.equal(queryLog.length, normalizedBatchReplayQueries);
+assert.deepEqual(Array.from(normalizedBatchReplay.attempts, item => item.attempt.score), [4, 4]);
+cache.get('config').namespace.setQuestionStorage('legacy');
 
 const feedModule = await load(path.join(BACKEND, 'endpoints', 'getQuestions.js'));
 await feedModule.evaluate();

@@ -91,16 +91,25 @@ backend/telegram/
 │  └─ 001_text_account_ids_to_integer.sql  # manual TEXT→INTEGER runbook
 └─ tgcloud/
    ├─ endpoints/
-   │  ├─ getQuestions.js      # eight-question Turso feed
+   │  ├─ getQuestions.js      # legacy eight-question Turso feed/fallback
    │  ├─ getMeta.js           # safe profile summary + admin counts
    │  ├─ getProfile.js        # first-visit profile creation + progress
    │  ├─ getAttempts.js       # restore latest attempts for visible questions
    │  ├─ recordAttempt.js     # server-side grading + idempotent persistence
+   │  ├─ recordAttempts.js    # validated batch grading/idempotent replay
+   │  ├─ getCatalog.js        # public exam/subject/chapter/paper metadata
+   │  ├─ getQuestionSet.js    # paginated chapter/paper questions
+   │  ├─ getSessions.js       # verified user's resumable sets
+   │  ├─ saveSession.js       # owned session upsert
    │  └─ getAdminOverview.js  # read-only ADMIN_ID overview
    ├─ handlers/message.js     # /start /practice /help /id /stats
    ├─ lib/
    │  ├─ identity.js          # pure HMAC-SHA256, numeric IDs, XP/level rules
    │  ├─ answers.js           # shared normalization and server grading
+   │  ├─ attempt-validation.js # single/batch input and replay validation
+   │  ├─ catalog.js           # shared filters, views, and deterministic order
+   │  ├─ question-store.js    # legacy/normalized question reads + marking
+   │  ├─ sessions.js          # session normalization and ownership
    │  ├─ users.js             # verified identity + SQLite profile repository
    │  ├─ turso.js             # zero-dependency Turso HTTP pipeline client
    │  └─ turso-config.js      # empty committed template; CI renders a temp copy
@@ -192,12 +201,13 @@ the fetched revision provides concurrency protection. `npm run tg:push:code` is
 the separate code-only option and leaves static hosting untouched.
 
 After deployment, `scripts/ci/smoke-telegram-mini-app.mjs` fetches the new static
-page and sends empty, unauthenticated POSTs to `getProfile`, `getMeta`,
-`getQuestions`, and `recordAttempt`. Telegram documents HTTP 401 at its initData
-gate, so 401 proves these requests no longer stop at a static host's 405. The
-smoke test sends no token, initData, user ID, or answer and does not print
-response bodies. Copy the exact URL from the push/smoke log into BotFather as
-described in section 1.
+page and marking table, then sends empty, unauthenticated POSTs to all ten Mini
+App routes: profile/metadata, legacy questions and attempt restoration/recording,
+catalog/question-set, session load/save, and batch recording. Telegram documents
+HTTP 401 at its initData gate, so 401 proves these requests no longer stop at a
+static host's 405. The smoke test sends no token, initData, user ID, or answer
+and does not print response bodies. Copy the exact URL from the push/smoke log
+into BotFather as described in section 1.
 
 The workflow never uses `--force` and never runs `tgcloud migrate` or the manual
 SQL runbook. Schema changes remain a separate reviewed operation. Secret
@@ -243,7 +253,10 @@ guarded by `isAdmin(ctx.initData.user)` on the server.
   and streak fields.
 - `telegram_attempts`: one row per submitted attempt, with a random client
   attempt ID for idempotent retries, the answer JSON, server grading mode,
-  correctness, XP award, mode, and timestamp.
+  correctness, XP award, mode, timestamp, and nullable marking/score snapshots
+  for normalized-mode idempotent replay.
+- `telegram_sessions`: owned resumable chapter/paper positions and filters;
+  browser caches are only a local-first hint, not proof of account ownership.
 - `app_meta`: the existing bot-local key/value table.
 
 There are no enforced foreign keys in this SQLite environment.  Endpoints enforce
@@ -303,6 +316,11 @@ All endpoints receive the verified Telegram context automatically.
 | `getProfile` | `{}` | Creates/refreshes the profile, then returns `profile`, `progress`, and eight recent attempts. |
 | `getAttempts` | `{ questionUids: string[] }` | Latest saved attempt for each requested question belonging to the verified user; restores answers after reopening. |
 | `recordAttempt` | `{ attemptId, questionUid, mode, answer }` | Reloads the question from Turso, grades on the server, stores the attempt, and returns updated progress. |
+| `recordAttempts` | `{ attempts: [...] }` | Validates and grades a bounded batch with the same ownership/idempotency rules; metrics count question fetches only. |
+| `getCatalog` | `{ exam? }` | Returns public corpus metadata for Studio selection without question payloads or profile data. |
+| `getQuestionSet` | `{ mode, exam, subject/chapter or paperId, page?, limit?, filters? }` | Returns 1–10 questions with deterministic ordering and explicit legacy/normalized read metrics. |
+| `getSessions` | `{}` | Returns only the verified user's saved chapter/paper positions. |
+| `saveSession` | `{ sessionId, mode, exam, ..., page, limit }` | Validates and upserts a session owned by the verified user; conflicting ownership is rejected. |
 | `getAdminOverview` | `{}` | Read-only totals/recent safe profile fields; rejects non-admins. |
 
 `recordAttempt` accepts only validated choice, integer, or explicit self-assessment
@@ -343,28 +361,32 @@ in `ideas.md`.
 
 ## 8. Mini App behavior
 
-`frontend/tg.html`, `frontend/src/tg-app.ts`, and
-`frontend/src/tg-diagnostics.ts` provide:
+`frontend/tg.html`, `frontend/src/tg-studio.ts`, `frontend/src/tg-store.ts`,
+`frontend/src/tg-app.ts`, and `frontend/src/tg-diagnostics.ts` provide:
 
-- a mobile practice feed with exam tabs, stable pagination, interactive choice /
-  numeric answers, solution reveal, and explicit self-assessment;
+- a chapter/paper Studio with deterministic catalog ordering, 1–10 question
+  pages, filters, resumable sessions, interactive choice/numeric answers,
+  solution reveal, explicit self-assessment, and verified single/batch grading;
+- the legacy mobile feed as a fallback if Studio cannot initialize, with exam
+  tabs, stable pagination, and the same server-verified attempt boundary;
 - a **My progress** view with Telegram display name/username, automatic account
   ID, approved member number when present, attempts, correct answers, accuracy,
   correct-answer XP, level, streaks, and recent attempts;
 - saved-attempt restoration through `getAttempts`, so closing and reopening the
-  Mini App reloads server-side progress rather than relying on localStorage;
-- a persistent connection panel for profile, metadata, question, restoration,
-  attempt-recording, and admin-overview failures, with retry and copy-report
-  actions; the status pill never claims an unverified save;
+  Mini App reloads server-side progress rather than relying only on localStorage;
+- a persistent connection panel for profile, metadata, catalog/question,
+  restoration, session, attempt-recording, and admin-overview failures, with
+  retry and copy-report actions; the status pill never claims an unverified save;
 - a read-only admin overview only when the verified profile is the configured
   top admin.
 
 The page has no Turso script or credential, no account-ID secret, and no
-`data.js`/static-shard loader (that loader fetches eager question banks). It loads
-only the self-hosted `math.js` renderer for question notation and waits for that
-renderer before the first question paint; this does not fetch question data.
-Outside Telegram, empty `initData` shows the lock screen and makes no endpoint calls.
-There is deliberately no static-question fallback on this gated page.
+`data.js`/static-shard loader (that loader fetches eager question banks). It uses
+only self-hosted scripts/assets, waits for the self-hosted `math.js` renderer
+before question paint, and loads the public `marking-schemes.json` rules for slim
+question display. Neither asset fetches question data. Outside Telegram, empty
+`initData` shows the lock screen and makes no endpoint calls. There is
+deliberately no static-question fallback on this gated page.
 
 ## 9. Admin diagnostics and HTTP 405 runbook
 
@@ -419,9 +441,15 @@ restoration, admin pagination, database-fault handling, and bot-entry URLs using
 in-memory SDK doubles. The frontend test builds the minimal bundle, reproduces
 HTTP 405 for profile/metadata/questions, checks report/console redaction, and
 verifies a mocked successful retry. These suites contact no Telegram, Turso, or
-production data. A real Telegram client and a reviewed staging migration are
-still required before release; local mocks are not a substitute for that
-end-to-end check, including real SDK conflict/transaction behavior.
+production data. Catalog/endpoint suites also cover deterministic ordering,
+legacy/normalized read counts, session ownership, slim-payload restoration,
+single/batch idempotency, and exhaustive frontend/server marking parity across
+31,432 questions. The compiled Studio rehearsal covers chapter/paper startup,
+1–10 settings, next-set caching, account-partitioned private caches, batch score
+snapshots, and stale-response protection. A real Telegram client and a reviewed
+staging migration are still required before release; local mocks are not a
+substitute for that end-to-end check, including real SDK conflict/transaction
+behavior.
 
 ## Rollout boundaries
 
@@ -429,6 +457,7 @@ end-to-end check, including real SDK conflict/transaction behavior.
 | --- | --- |
 | Regular Cloudflare Pages website + Telegram-hosted same-origin Mini App/feed + Turso questions | Same-origin hosting implemented in this working tree; production rollout requires `main` deployment and the BotFather menu update |
 | Automatic numeric Telegram profiles, mobile profile/progress, persistent attempts, correct-answer XP and levels | Implemented in this working tree; not deployed by the tests |
+| Chapter/paper Studio, resumable sessions, additive normalized catalog and marking snapshots | Offline implementation/tests only; `QUESTION_STORAGE='legacy'`; explicit approval, backup, staging, and additive migration required before cutover |
 | Active-time tracking and cosmetic ranks | Dropped for now at the user's direction |
 | Top-admin member-number requests/approval and audited role delegation | Design only — see `ideas.md` |
 | Officer/sergeant/vice-commander RBAC and secure admin-panel enforcement | Later phase — see `ideas.md` |

@@ -18,9 +18,10 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const FRONTEND = path.join(ROOT, 'frontend');
 const DEFAULT_OUT = path.join(ROOT, 'backend', 'telegram', 'dist');
-const ENTRY_POINTS = ['utils', 'math', 'ui', 'tg-diagnostics', 'tg-app'];
+const ENTRY_POINTS = ['utils', 'math', 'ui', 'tg-diagnostics', 'tg-store', 'tg-studio', 'tg-app'];
 const STATIC_FILES = [
   'favicon.svg',
+  'marking-schemes.json',
   'css/style.css',
   'css/components.css',
   'css/telegram.css'
@@ -30,6 +31,7 @@ const REQUIRED_OUTPUT = [
   'index.html',
   'tg.html',
   'favicon.svg',
+  'marking-schemes.json',
   'css/style.css',
   'css/components.css',
   'css/telegram.css',

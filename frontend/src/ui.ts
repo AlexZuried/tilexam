@@ -332,6 +332,10 @@
 
   function questionHeadHTML(q, opts) {
     opts = opts || {};
+    // Studio/normalized rows resolve marks through TgStore before rendering;
+    // older callers may still omit them. Never crash the whole question card.
+    const marks = Array.isArray(q.marks) && q.marks.length === 2 && q.marks.every(Number.isFinite)
+      ? q.marks.map(Number) : [1, 0];
     return '<div class="q-top"><div class="q-tags">' +
       (opts.index != null ? '<span class="q-num">Q' + (opts.index + 1) + (opts.total ? ' <span class="muted">/ ' + opts.total + '</span>' : '') + '</span>' : '') +
       examBadge(q.exam) +
@@ -340,7 +344,7 @@
       '<span class="badge diff-chip diff-' + escapeHTML(q.difficulty) + '">' + escapeHTML(q.difficulty) + '</span>' +
       '<span class="badge">' + escapeHTML(typeLabel(q.type)) + '</span>' +
       (opts.yearBadge && q.year ? '<span class="badge badge--primary">' + escapeHTML(paperShortTitle(q)) + '</span>' : '') +
-      '<span class="badge badge--primary" title="Marks: +' + q.marks[0] + ' correct, ' + q.marks[1] + ' wrong">+' + q.marks[0] + ' / ' + q.marks[1] + '</span>' +
+      '<span class="badge badge--primary" title="Marks: +' + marks[0] + ' correct, ' + marks[1] + ' wrong">+' + marks[0] + ' / ' + marks[1] + '</span>' +
       '</div><div class="q-actions"></div></div>' +
       '<div class="q-text">' + questionTextHTML(q) + '</div>';
   }

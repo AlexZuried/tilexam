@@ -15,6 +15,9 @@ const FAKE_TOKEN = 'offline_importer_test_token';
 const calls = [];
 let paperRows = 0;
 let questionRows = 0;
+let catalogPaperRows = 0;
+let catalogQuestionRows = 0;
+let catalogChapterRows = 0;
 
 function encodeCell(value) {
   return { type: 'integer', value: String(value) };
@@ -41,14 +44,18 @@ const server = http.createServer((req, res) => {
         const sql = request.stmt.sql;
         if (sql.startsWith('INSERT INTO papers ')) paperRows++;
         if (sql.startsWith('INSERT INTO questions ')) questionRows++;
+        if (sql.startsWith('INSERT INTO catalog_papers ')) catalogPaperRows++;
+        if (sql.startsWith('INSERT INTO catalog_questions ')) catalogQuestionRows++;
+        if (sql.startsWith('INSERT INTO catalog_chapters ')) catalogChapterRows++;
         const verifying = sql.startsWith('SELECT (SELECT COUNT(*) FROM papers)');
+        const catalogVerifying = sql.startsWith('SELECT (SELECT COUNT(*) FROM catalog_papers)');
         results.push({
           type: 'ok',
           response: {
             type: 'execute',
             result: {
-              cols: verifying ? [{ name: 'papers' }, { name: 'questions' }] : [],
-              rows: verifying ? [[encodeCell(paperRows), encodeCell(questionRows)]] : [],
+              cols: verifying ? [{ name: 'papers' }, { name: 'questions' }] : catalogVerifying ? [{ name: 'papers' }, { name: 'questions' }, { name: 'chapters' }] : [],
+              rows: verifying ? [[encodeCell(paperRows), encodeCell(questionRows)]] : catalogVerifying ? [[encodeCell(catalogPaperRows), encodeCell(catalogQuestionRows), encodeCell(catalogChapterRows)]] : [],
               affected_row_count: sql.startsWith('INSERT INTO ') ? 1 : 0
             }
           }
@@ -95,6 +102,22 @@ function ok(result, label) {
 
 function statements(body) {
   return body.requests.filter(request => request.type === 'execute').map(request => request.stmt);
+}
+
+function verifyNormalizedAggregates(catalogStatements) {
+  return new Promise((resolve, reject) => {
+    const checker = path.join(ROOT, 'scripts', 'ci', 'check_normalized_aggregates.py');
+    const child = spawn('python3', [checker], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', code => {
+      if (code !== 0) reject(new Error('Normalized SQLite aggregate fixture failed\n' + stdout + '\n' + stderr));
+      else resolve(stdout.trim());
+    });
+    child.stdin.end(JSON.stringify({ statements: catalogStatements }));
+  });
 }
 
 await new Promise((resolve, reject) => {
@@ -153,6 +176,54 @@ try {
   assert.ok(insertedQuestions.every(stmt => stmt.sql.includes('ON CONFLICT(uid) DO UPDATE SET')));
   assert.ok(inserted.every(stmt => !stmt.sql.includes('INSERT OR REPLACE')));
   assert.equal(calls.flatMap(statements).filter(stmt => stmt.sql.startsWith('SELECT (SELECT COUNT(*) FROM papers)')).length, 1);
+
+  // Opt-in normalized mode dual-writes legacy rows, adds scoped catalog rows,
+  // and relocates only marks/chapter/type out of the slim JSON payload.
+  const beforeNormalized = calls.length;
+  const normalized = await run(IMPORTER, ['--exam', 'SSC CGL', '--normalized', '--batch', '7'], {
+    TURSO_DATABASE_URL: databaseURL, TURSO_AUTH_TOKEN: FAKE_TOKEN
+  });
+  ok(normalized, 'normalized dual-write upload');
+  assert.match(normalized.stdout, /no deletes/);
+  assert.match(normalized.stdout, /legacy rows retained/);
+  const normalizedCalls = calls.slice(beforeNormalized);
+  const normalizedStatements = normalizedCalls.flatMap(statements);
+  const catalogPapers = normalizedStatements.filter(stmt => stmt.sql.startsWith('INSERT INTO catalog_papers '));
+  const catalogQuestions = normalizedStatements.filter(stmt => stmt.sql.startsWith('INSERT INTO catalog_questions '));
+  const catalogChapters = normalizedStatements.filter(stmt => stmt.sql.startsWith('INSERT INTO catalog_chapters '));
+  assert.equal(catalogPapers.length, expected.papers);
+  assert.equal(catalogQuestions.length, expected.questions);
+  assert.ok(catalogChapters.length > 0);
+  assert.equal(normalizedStatements.filter(stmt => stmt.sql.startsWith('INSERT INTO papers ')).length, expected.papers);
+  assert.equal(normalizedStatements.filter(stmt => stmt.sql.startsWith('INSERT INTO questions ')).length, expected.questions);
+  assert.ok(normalizedStatements.filter(stmt => stmt.sql.startsWith('INSERT INTO catalog_')).every(stmt => stmt.sql.includes('ON CONFLICT') && !stmt.sql.includes('INSERT OR REPLACE')));
+  assert.equal(normalizedStatements.some(stmt => stmt.sql.startsWith('DELETE ') || stmt.sql.startsWith('DROP ')), false);
+  for (const stmt of catalogQuestions) {
+    const rawNumber = stmt.args[5].value;
+    const parsedNumber = Number.parseFloat(String(rawNumber == null ? '' : rawNumber).trim());
+    assert.equal(Number(stmt.args[6].value), Number.isFinite(parsedNumber) ? parsedNumber : Number.MAX_SAFE_INTEGER,
+      'normalized number_sort differs from legacy questionNumber');
+    const payload = JSON.parse(stmt.args[10].value);
+    assert.equal(Object.hasOwn(payload, 'marks'), false, 'slim payload retained marks');
+    assert.equal(Object.hasOwn(payload, 'chapter'), false, 'slim payload retained chapter');
+    assert.equal(Object.hasOwn(payload, 'type'), false, 'slim payload retained type');
+    assert.ok(payload.question, 'slim payload lost question content');
+    assert.ok(payload.solution, 'slim payload lost solution/grading content');
+  }
+  for (const call of normalizedCalls) {
+    assert.ok(call.requests.filter(request => request.type === 'execute').length <= 7);
+  }
+  const chapterWrites = normalizedStatements.filter(stmt => stmt.sql.startsWith('INSERT INTO catalog_chapters '));
+  assert.ok(chapterWrites.every(stmt => !stmt.sql.includes('question_count=excluded.question_count')));
+  assert.ok(chapterWrites.every(stmt => stmt.sql.includes('SELECT COUNT(*) FROM catalog_questions')));
+  assert.equal(normalizedStatements.filter(stmt => stmt.sql.startsWith('UPDATE catalog_chapters ')).length, 1,
+    'full-database chapter refresh must run exactly once');
+  console.log(await verifyNormalizedAggregates(normalizedStatements));
+  const refusedWipe = await run(IMPORTER, ['--normalized', '--wipe', '--dry-run'], {
+    TURSO_DATABASE_URL: '', TURSO_AUTH_TOKEN: ''
+  });
+  assert.notEqual(refusedWipe.code, 0, 'normalized wipe must require a separate reviewed workflow');
+  assert.equal(calls.length, beforeNormalized + normalizedCalls.length, 'refused wipe made HTTP calls');
 
   // Schema-only does not need a corpus at all.
   const isolatedRoot = path.join(tempRoot, 'schema-only');

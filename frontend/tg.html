@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <script>(function(){try{var t=localStorage.getItem('mx_theme');if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t==='dark')document.documentElement.setAttribute('data-theme','dark');}catch(e){}})();</script>
 <title>Tilexam · Telegram Practice</title>
-<meta name="description" content="Practice JEE and NEET questions in the Tilexam Telegram Mini App, with your profile and progress saved securely.">
+<meta name="description" content="Choose chapters or papers, practice JEE and NEET questions in Tilexam Telegram, and resume saved progress securely.">
 <meta name="robots" content="noindex">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <meta name="theme-color" content="#0F5257">
@@ -25,50 +25,102 @@
   <section id="tg-lock" class="feature-card hidden tg-lock" aria-live="polite"></section>
 
   <section id="tg-app" class="hidden">
-    <div class="tg-app-heading">
-      <div><p class="tg-eyebrow">YOUR TELEGRAM STUDY SPACE</p><h1>Keep your momentum.</h1><p class="tg-subtitle">Solve a few questions. Your progress stays here when you come back.</p></div>
-      <button class="icon-btn tg-refresh" id="tg-refresh" type="button" aria-label="Refresh profile and questions" title="Refresh">↻</button>
+    <div id="tg-studio-root" class="hidden">
+      <div class="tg-app-heading tg-studio-heading">
+        <div><p class="tg-eyebrow">✦ YOUR TELEGRAM STUDY SPACE</p><h1>Learn with direction.</h1><p class="tg-subtitle">Choose a chapter or a full paper. Pick 1–10 questions per set and resume exactly where you stopped.</p></div>
+        <div class="tg-studio-header-actions"><button class="icon-btn" id="tg-studio-theme" type="button" aria-label="Toggle dark or light theme" title="Theme">◐</button><button class="icon-btn tg-refresh" id="tg-studio-refresh" type="button" aria-label="Refresh catalog and profile" title="Refresh">↻</button></div>
+      </div>
+      <section id="tg-studio-diagnostics" class="tg-diagnostics hidden" aria-label="Telegram connection diagnostics" aria-live="polite"></section>
+      <nav class="tg-view-tabs tg-studio-tabs" aria-label="Studio views">
+        <button class="tg-view-tab is-active" type="button" data-studio-view="practice"><span>▦</span> Practice</button>
+        <button class="tg-view-tab" type="button" data-studio-view="saved"><span>🔖</span> Saved</button>
+        <button class="tg-view-tab" type="button" data-studio-view="profile"><span>◎</span> Profile</button>
+      </nav>
+
+      <section id="tg-studio-practice" class="tg-studio-view" aria-label="Chapter and paper practice">
+        <div id="tg-studio-mode" class="tg-mode-grid" aria-label="First choose a practice mode"></div>
+        <section class="tg-selector-card">
+          <div class="tg-selector-step"><span>02</span><div><h2>Choose your exam</h2><p>Available question banks, newest papers first.</p></div></div>
+          <div id="tg-studio-exams" class="tg-exam-tabs" role="tablist" aria-label="Choose an exam"></div>
+          <div id="tg-studio-filters" class="tg-filter-grid"></div>
+        </section>
+        <section class="tg-selector-card tg-catalog-card">
+          <div class="tg-selector-step"><span>03</span><div><h2 id="tg-studio-catalog-title">Choose a chapter</h2><p id="tg-studio-catalog-subtitle">Subjects and chapters are grouped without duplicate entries.</p></div></div>
+          <div id="tg-studio-catalog"></div>
+        </section>
+        <div id="tg-studio-selection" class="tg-selection-bar" aria-live="polite"></div>
+
+        <section id="tg-studio-question-area" class="hidden" aria-label="Question set">
+          <div id="tg-studio-question-header"></div>
+          <div id="tg-studio-status" class="results-bar tg-status" aria-live="polite"></div>
+          <div id="tg-studio-list" class="tg-question-list"></div>
+          <div id="tg-studio-pager" class="tg-pager"></div>
+        </section>
+      </section>
+
+      <section id="tg-studio-saved" class="tg-studio-view hidden" aria-label="Saved progress">
+        <div class="tg-section-heading"><div><p class="tg-eyebrow">🔖 PICK UP WHERE YOU LEFT OFF</p><h2>Saved progress</h2><p>This device is checked first. If its cache was deleted, verified Telegram Serverless sessions are restored here.</p></div></div>
+        <div id="tg-studio-sessions"></div>
+      </section>
+
+      <section id="tg-studio-profile" class="tg-studio-view hidden" aria-label="Profile, progress, and settings">
+        <div id="tg-studio-profile-content"><div class="tg-loading-card"><span class="tg-spinner"></span><p>Loading your cached profile…</p></div></div>
+        <section class="tg-settings-card">
+          <div><p class="tg-eyebrow">⚙ LOCAL PREFERENCES</p><h2>Make it yours</h2><p>Theme and page size stay in this browser's local cache.</p></div>
+          <div class="tg-setting-row"><span><strong>Appearance</strong><small>Dark, light, or match Telegram</small></span><div class="tg-segmented" id="tg-studio-theme-options"><button type="button" data-theme-choice="light">☀ Light</button><button type="button" data-theme-choice="dark">🌙 Dark</button><button type="button" data-theme-choice="system">◐ Auto</button></div></div>
+          <div class="tg-setting-row"><span><strong>Questions per set</strong><small>Default 10 · Next set loads the following 1–10</small></span><select id="tg-studio-page-size" class="input" aria-label="Questions per set"></select></div>
+          <div id="tg-studio-metrics" class="tg-cache-metrics"></div>
+        </section>
+      </section>
     </div>
 
-    <section id="tg-diagnostics" class="tg-diagnostics hidden" aria-label="Telegram connection diagnostics" aria-live="polite"></section>
-
-    <nav class="tg-view-tabs" aria-label="Mini App views">
-      <button class="tg-view-tab is-active" type="button" data-view="practice"><span>▦</span> Practice</button>
-      <button class="tg-view-tab" type="button" data-view="profile"><span>◎</span> My progress</button>
-    </nav>
-
-    <section id="tg-practice-view" class="tg-view" aria-label="Question practice">
-      <div class="tg-section-heading"><div><h2>Practice questions</h2><p>Eight questions at a time, served through the Telegram backend.</p></div><span class="tg-live-pill" id="tg-connection-pill"><i></i><span>Connecting…</span></span></div>
-      <div class="tg-exam-tabs" id="tg-tabs" role="tablist" aria-label="Choose an exam">
-        <button class="tg-exam-tab is-active" data-exam="JEE Main" type="button" role="tab">JEE Main</button>
-        <button class="tg-exam-tab" data-exam="JEE Advanced" type="button" role="tab">JEE Advanced</button>
-        <button class="tg-exam-tab" data-exam="NEET" type="button" role="tab">NEET</button>
+    <div id="tg-legacy-root">
+      <div class="tg-app-heading">
+        <div><p class="tg-eyebrow">YOUR TELEGRAM STUDY SPACE</p><h1>Keep your momentum.</h1><p class="tg-subtitle">Solve a few questions. Your progress stays here when you come back.</p></div>
+        <button class="icon-btn tg-refresh" id="tg-refresh" type="button" aria-label="Refresh profile and questions" title="Refresh">↻</button>
       </div>
-      <div id="tg-status" class="results-bar tg-status" aria-live="polite"></div>
-      <div id="tg-list" class="tg-question-list"></div>
-      <div id="tg-pager" class="tg-pager"></div>
-    </section>
-
-    <section id="tg-profile-view" class="tg-view hidden" aria-label="Your profile and progress">
-      <div id="tg-profile-content"><div class="tg-loading-card"><span class="tg-spinner"></span><p>Loading your Telegram profile…</p></div></div>
-      <section id="tg-admin-overview" class="tg-admin hidden" aria-label="Top admin overview"></section>
-    </section>
+      <section id="tg-diagnostics" class="tg-diagnostics hidden" aria-label="Telegram connection diagnostics" aria-live="polite"></section>
+      <nav class="tg-view-tabs" aria-label="Mini App views">
+        <button class="tg-view-tab is-active" type="button" data-view="practice"><span>▦</span> Practice</button>
+        <button class="tg-view-tab" type="button" data-view="profile"><span>◎</span> My progress</button>
+      </nav>
+      <section id="tg-practice-view" class="tg-view" aria-label="Question practice">
+        <div class="tg-section-heading"><div><h2>Practice questions</h2><p>Eight questions at a time, served through the Telegram backend.</p></div><span class="tg-live-pill" id="tg-connection-pill"><i></i><span>Connecting…</span></span></div>
+        <div class="tg-exam-tabs" id="tg-tabs" role="tablist" aria-label="Choose an exam">
+          <button class="tg-exam-tab is-active" data-exam="JEE Main" type="button" role="tab">JEE Main</button>
+          <button class="tg-exam-tab" data-exam="JEE Advanced" type="button" role="tab">JEE Advanced</button>
+          <button class="tg-exam-tab" data-exam="NEET" type="button" role="tab">NEET</button>
+        </div>
+        <div id="tg-status" class="results-bar tg-status" aria-live="polite"></div>
+        <div id="tg-list" class="tg-question-list"></div>
+        <div id="tg-pager" class="tg-pager"></div>
+      </section>
+      <section id="tg-profile-view" class="tg-view hidden" aria-label="Your profile and progress">
+        <div id="tg-profile-content"><div class="tg-loading-card"><span class="tg-spinner"></span><p>Loading your Telegram profile…</p></div></div>
+        <section id="tg-admin-overview" class="tg-admin hidden" aria-label="Top admin overview"></section>
+      </section>
+    </div>
   </section>
 </main>
 <nav class="tg-bottom-nav hidden" id="tg-bottom-nav" aria-label="Mobile navigation">
   <button type="button" class="is-active" data-view="practice"><span>▦</span><small>Practice</small></button>
   <button type="button" data-view="profile"><span>◎</span><small>Progress</small></button>
 </nav>
+<nav class="tg-bottom-nav hidden" id="tg-studio-nav" aria-label="Studio mobile navigation">
+  <button type="button" class="is-active" data-studio-view="practice"><span>▦</span><small>Practice</small></button>
+  <button type="button" data-studio-view="saved"><span>🔖</span><small>Saved</small></button>
+  <button type="button" data-studio-view="profile"><span>◎</span><small>Profile</small></button>
+</nav>
 <div class="toast-root" id="toast-root" aria-live="polite"></div>
 <noscript><div class="noscript-note">Tilexam needs JavaScript enabled to load the Mini App.</div></noscript>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<!-- Questions and profile data are fetched only through Telegram Serverless.
-     No data.js/shard loader, Turso credentials, Telegram ID, or account-ID
-     secret ship to this page. -->
+<!-- No question shards, Turso credentials, Telegram ID, or account-ID secret ship here. -->
 <script src="dist/utils.js" defer></script>
 <script src="dist/math.js" defer></script>
 <script src="dist/ui.js" defer></script>
 <script src="dist/tg-diagnostics.js" defer></script>
+<script src="dist/tg-store.js" defer></script>
+<script src="dist/tg-studio.js" defer></script>
 <script src="dist/tg-app.js" defer></script>
 </body>
 </html>

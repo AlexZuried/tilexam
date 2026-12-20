@@ -360,7 +360,7 @@
       number: String(row.number || ''),
       type,
       difficulty: row.difficulty || 'Moderate',
-      marks: Array.isArray(q.marks) && q.marks.length === 2 ? q.marks : [1, 0],
+      marks: Array.isArray(q.marks) && q.marks.length === 2 && q.marks.every(Number.isFinite) ? q.marks.map(Number) : [1, 0],
       text: textOf(q.question && q.question.text),
       images: q.question && Array.isArray(q.question.images) ? q.question.images : [],
       options,
@@ -901,6 +901,12 @@
 
   async function init() {
     if (booted) return;
+    const studio = window.MX && MX.TgStudio;
+    if (studio && studio.active === 'pending') {
+      document.addEventListener('tg-studio-fallback', () => { studio.active = false; init(); }, { once: true });
+      return;
+    }
+    if (studio && studio.active === true) return;
     booted = true;
     if (typeof $ !== 'function' || !MX.UI) return;
     if (tg) {

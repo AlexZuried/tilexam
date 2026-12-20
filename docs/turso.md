@@ -15,9 +15,10 @@ static questions would hide an outage and produce inconsistent state.
 
 | Data | Canonical store | Access path |
 | --- | --- | --- |
-| Papers and questions | Turso `papers` / `questions` | Telegram Serverless `getQuestions`, `getAttempts`, and `recordAttempt` |
+| Papers and questions | Turso `papers` / `questions`; opt-in additive `catalog_*` tables | Telegram Serverless `getQuestions`, `getCatalog`, `getQuestionSet`, `getAttempts`, `recordAttempt`, and `recordAttempts` |
 | Telegram identity/profile | Serverless SQLite `telegram_profiles` | Verified `ctx.initData.user` → `sdk/db` |
-| Attempts and answer history | Serverless SQLite `telegram_attempts` | `recordAttempt` / `getAttempts` |
+| Attempts and answer history | Serverless SQLite `telegram_attempts` | `recordAttempt` / `recordAttempts` / `getAttempts` |
+| Resumable chapter/paper positions | Browser cache first, then Serverless SQLite `telegram_sessions` | `saveSession` / `getSessions`; account ownership checked |
 | XP, levels, streaks | Serverless SQLite profile columns | Derived by approved backend rules |
 | Regular web demo accounts/progress | Browser localStorage | Existing web-only flow; not Telegram authentication |
 
@@ -62,6 +63,44 @@ questions(uid, exam, year, paper_id, subject, number, chapter, type, difficulty,
 `questions.data` contains raw source-format question JSON.  The Telegram backend
 reads it for display and for server-side grading; it does not trust a correctness
 value supplied by the Mini App.
+
+### Opt-in normalized catalog — not enabled
+
+`QUESTION_STORAGE` remains `'legacy'`. The additive `catalog_papers`,
+`catalog_chapters`, and `catalog_questions` schema is available through
+`node scripts/turso/upload.mjs --normalized`, which dual-writes legacy and
+normalized rows and refuses `--wipe`. Filtered imports recalculate chapter
+aggregates from the full catalog rather than replacing them with subset totals.
+`catalog_questions.number_sort` stores the same numeric-prefix/blank-last
+ordering key as the legacy comparator; any older preview table needs a reviewed
+additive column/index migration before using this importer. No live normalized import, cleanup,
+cutover, or migration has been performed; offline tests use only dry runs,
+loopback mocks, and temporary SQLite fixtures.
+
+A future cutover requires separate explicit approval, a reviewed backup, and
+staging verification of all of the following:
+
+1. Run the normalized dual-write without delete/wipe cleanup and compare legacy
+   versus normalized UIDs, ordering, filters, slim payloads, and marking rules.
+2. Review and apply the additive Serverless migration for `telegram_sessions`
+   and nullable `telegram_attempts.marks` / `score`. Legacy code does not reference
+   those attempt columns; normalized code snapshots them for idempotent replay.
+3. Regenerate/check `frontend/marking-schemes.json` and the server module with
+   `node scripts/turso/build_marking_schemes.mjs --check`. Exam defaults, paper
+   defaults, and subject/question exceptions must match; XP rules do not change.
+4. Only then change `QUESTION_STORAGE` to `'normalized'` in the reviewed server-only
+   deployment configuration. Legacy rows and every user table remain retained.
+
+Catalog reads and normalized question pages use one Turso pipeline request. A
+legacy chapter page explicitly needs two (metadata plus payload). Batch metrics
+count only the question-key fetch, not Serverless profile/attempt/replay work;
+they are not total request or billing measurements.
+
+For a manual read-only remote measurement, use the `turso-audit.yml` Actions
+workflow with the existing `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` secret
+names. It issues only generated SELECT/EXPLAIN statements, suppresses credentials
+and question/user content, and separates logical SQL bytes, optional physical
+`dbstat` pages, and engine metrics without estimating Turso billing.
 
 ## 2. Configure the Telegram backend
 
@@ -111,6 +150,8 @@ conversion.
 node scripts/turso/upload.mjs --dry-run
 node scripts/ci/check-bank.mjs
 npm run test:telegram
+npm run test:telegram-frontend
+npm run test:turso
 ```
 
 The dry run reports corpus counts without HTTP calls.  Telegram tests use local
@@ -134,7 +175,8 @@ python3 scripts/turso/audit_schema.py --corpus --repeat 5 --check
 
 `test:turso` mocks the loopback HTTP pipeline and checks request batching, true
 `ON CONFLICT ... DO UPDATE` upserts, dry-run/schema-only isolation, pre-wipe
-validation, and token non-disclosure. The auditor uses only temporary local
+validation, normalized full-database aggregates (including filtered/moved rows),
+read-only audit redaction, and token non-disclosure. The auditor uses only temporary local
 SQLite databases (a deterministic fixture by default, or the full repository
 corpus) and checks schema invariants plus identical results before/after the
 proposed index. Neither command contacts Turso or deploys Telegram. No migration

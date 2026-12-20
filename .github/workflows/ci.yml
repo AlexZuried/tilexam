@@ -103,3 +103,4 @@ jobs:
           node scripts/ci/test-telegram-deploy.mjs --cli \
             "$CLI_INSTALL_DIR/node_modules/@tgcloud/cli/bin/tgcloud.js"
           node scripts/ci/test-telegram-frontend.mjs --esbuild-module "$ESBUILD_MODULE"
+          node scripts/ci/test-telegram-studio.mjs --esbuild-module "$ESBUILD_MODULE"

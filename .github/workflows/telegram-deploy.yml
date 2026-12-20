@@ -94,6 +94,7 @@ jobs:
         run: |
           node scripts/ci/test-telegram-deploy.mjs --cli "$CLI_BIN"
           node scripts/ci/test-telegram-frontend.mjs --esbuild-module "$ESBUILD_MODULE"
+          node scripts/ci/test-telegram-studio.mjs --esbuild-module "$ESBUILD_MODULE"
 
       - name: Validate secrets and prepare an isolated runtime copy
         env:

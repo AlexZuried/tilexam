@@ -9,7 +9,8 @@
 import { db, EndpointError } from 'sdk';
 import { desc, eq } from 'sdk/db';
 import { telegramAttempts, telegramProfiles } from '../schema.js';
-import { ACCOUNT_ID_SECRET, isAdmin } from './turso-config.js';
+import { ACCOUNT_ID_SECRET, isAdmin, QUESTION_STORAGE } from './turso-config.js';
+import { validMarks } from './marking.js';
 import {
   XP_PER_CORRECT_ANSWER,
   accountIdCandidate,
@@ -258,7 +259,7 @@ function streakAfter(previous, now) {
 }
 
 function attemptView(row) {
-  return {
+  const view = {
     id: row.id,
     correct: !!row.correct,
     gradeable: row.gradingMode !== 'self',
@@ -268,11 +269,15 @@ function attemptView(row) {
     answerText: row.answerText || '',
     xpAwarded: Number(row.xpAwarded) || 0
   };
+  const marks = validMarks(row.marks);
+  if (marks) view.marks = marks;
+  if (row.score != null && Number.isFinite(Number(row.score))) view.score = Number(row.score);
+  return view;
 }
 
 /* Return an existing attempt before any current-corpus grading is attempted.
  * This makes retries independent of later question edits or deletion. */
-export async function replayAttempt(profile, tgUser, input) {
+export async function replayAttempt(profile, tgUser, input, options = {}) {
   const attemptId = String(input.attemptId || '');
   const existing = await db.select().from(telegramAttempts)
     .where(eq(telegramAttempts.id, attemptId)).get();
@@ -284,17 +289,18 @@ export async function replayAttempt(profile, tgUser, input) {
   return {
     duplicate: true,
     attempt: attemptView(existing),
-    profile: await profilePayload(current, tgUser)
+    profile: options.deferProfile ? null : await profilePayload(current, tgUser),
+    profileRow: current
   };
 }
 
 /* Append an attempt exactly once and update aggregate counters. Only a correct
  * machine-graded answer earns 10 XP; incorrect and self-assessed attempts earn
  * zero. The endpoint supplies the server-computed grade, never the browser. */
-export async function appendAttempt(profile, tgUser, input, grade) {
+export async function appendAttempt(profile, tgUser, input, grade, options = {}) {
   const attemptId = String(input.attemptId || '');
   const now = Math.floor(Date.now() / 1000);
-  const replay = await replayAttempt(profile, tgUser, input);
+  const replay = options.replayChecked ? null : await replayAttempt(profile, tgUser, input, options);
   if (replay) return replay;
 
   const gradingMode = grade.gradeable ? 'server' : 'self';
@@ -313,12 +319,18 @@ export async function appendAttempt(profile, tgUser, input, grade) {
     mode: input.mode,
     createdAt: now
   };
+  /* Nullable additive columns are written only after normalized cutover. This
+   * keeps the legacy code path compatible with a not-yet-migrated database. */
+  if (QUESTION_STORAGE === 'normalized') {
+    attemptValues.marks = validMarks(grade.marks) || [1, 0];
+    attemptValues.score = Number.isFinite(Number(grade.score)) ? Number(grade.score) : 0;
+  }
   const inserted = await db.insert(telegramAttempts).values(attemptValues)
     .onConflictDoNothing({ target: telegramAttempts.id })
     .returning({ id: telegramAttempts.id }).run();
 
   if (Array.isArray(inserted) && inserted.length === 0) {
-    const raced = await replayAttempt(profile, tgUser, input);
+    const raced = await replayAttempt(profile, tgUser, input, options);
     if (raced) return raced;
     throw new EndpointError('The saved attempt could not be verified after a conflict.', { code: 'ATTEMPT_CONFLICT' });
   }
@@ -335,8 +347,8 @@ export async function appendAttempt(profile, tgUser, input, grade) {
       ':accountId': profile.accountId
     }
   );
-  const streak = streakAfter(profile, now);
   const updated = await freshProfile(profile.accountId);
+  const streak = streakAfter(updated, now);
   const level = levelForXp(updated.xp);
   await db.update(telegramProfiles).set({
     level,
@@ -345,10 +357,17 @@ export async function appendAttempt(profile, tgUser, input, grade) {
     lastActiveDay: streak.today,
     updatedAt: now
   }).where(eq(telegramProfiles.accountId, profile.accountId)).run();
-  const current = await freshProfile(profile.accountId);
+  const current = Object.assign({}, updated, {
+    level,
+    currentStreak: streak.currentStreak,
+    longestStreak: streak.longestStreak,
+    lastActiveDay: streak.today,
+    updatedAt: now
+  });
   return {
     duplicate: false,
     attempt: attemptView(attemptValues),
-    profile: await profilePayload(current, tgUser)
+    profile: options.deferProfile ? null : await profilePayload(current, tgUser),
+    profileRow: current
   };
 }

@@ -9,7 +9,7 @@
  * disabled.  Endpoints enforce the accountId relationship in application code.
  */
 
-import { table, text, integer, boolean, json, index, sql } from 'sdk/db';
+import { table, text, integer, boolean, json, real, index, sql } from 'sdk/db';
 
 /* Generic key/value table for bot-local settings. */
 export const appMeta = table('app_meta', {
@@ -53,8 +53,33 @@ export const telegramProfiles = table('telegram_profiles', {
   createdAtIdx: index('idx_telegram_profiles_created_at').on(t.createdAt)
 }));
 
-/* One row per submitted answer.  The client supplies a random attemptId so
- * retries are idempotent; correctness and XP are calculated by the backend. */
+/* Resumable chapter/paper selections. The browser cache is used first for a
+ * fast restart; these rows are the fallback when that cache is cleared. Answer
+ * grades and XP remain in telegram_attempts/telegram_profiles, never here. */
+export const telegramSessions = table('telegram_sessions', {
+  id: text('id').primaryKey(),
+  accountId: integer('account_id').notNull(),
+  mode: text('mode').notNull(),
+  exam: text('exam').notNull(),
+  subject: text('subject').notNull().default(''),
+  chapter: text('chapter').notNull().default(''),
+  paperId: text('paper_id').notNull().default(''),
+  year: text('year').notNull().default(''),
+  type: text('type').notNull().default(''),
+  questionType: text('question_type').notNull().default(''),
+  position: integer('position').notNull().default(0),
+  pageSize: integer('page_size').notNull().default(10),
+  createdAt: integer('created_at').notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at').notNull().default(sql`(unixepoch())`)
+}, t => ({
+  accountUpdatedIdx: index('idx_telegram_sessions_account_updated').on(t.accountId, t.updatedAt)
+}));
+
+/* One row per submitted answer. The client supplies a random attemptId so
+ * retries are idempotent; correctness, marking, score, and XP are calculated
+ * by the backend. marks/score are nullable for pre-normalized historical rows.
+ * Code references them only in normalized mode, after the reviewed additive
+ * migration; legacy deployments therefore remain rolling-deploy compatible. */
 export const telegramAttempts = table('telegram_attempts', {
   id: text('id').primaryKey(),
   accountId: integer('account_id').notNull(),
@@ -68,6 +93,8 @@ export const telegramAttempts = table('telegram_attempts', {
   answerInferred: boolean('answer_inferred'),
   answerText: text('answer_text'),
   xpAwarded: integer('xp_awarded').notNull().default(0),
+  marks: json('marks'),
+  score: real('score'),
   mode: text('mode').notNull().default('practice'),
   createdAt: integer('created_at').notNull().default(sql`(unixepoch())`)
 }, t => ({
