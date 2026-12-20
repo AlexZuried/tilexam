@@ -94,7 +94,7 @@ try {
   assert.equal(describe('getProfile', { type: 'NO_BRIDGE' }, 'app123.tgcloud.ai').category, 'BRIDGE_UNAVAILABLE');
   assert.equal(describe('getProfile', { status: 503, message: SECRET }, 'app123.tgcloud.ai').category, 'BACKEND_UNAVAILABLE');
 
-  // The live smoke helper is also rehearsed offline: four credential-free POSTs
+  // The live smoke helper is also rehearsed offline: ten credential-free POSTs
   // must reach the documented 401 gate, and a wrong-host 405 must be actionable.
   const smokeCalls = [];
   const smokeFetch = async (url, options = {}) => {
@@ -104,9 +104,9 @@ try {
     return { ok: false, status: 401, text: async () => SECRET };
   };
   const smoke = await verifyTelegramMiniApp('https://app123.tgcloud.ai/', smokeFetch);
-  assert.deepEqual(smoke.endpoints, ['getProfile', 'getMeta', 'getQuestions', 'recordAttempt']);
+  assert.deepEqual(smoke.endpoints, ['getProfile', 'getMeta', 'getQuestions', 'getAttempts', 'recordAttempt', 'getCatalog', 'getQuestionSet', 'getSessions', 'saveSession', 'recordAttempts']);
   const smokePosts = smokeCalls.filter(call => call.options.method === 'POST');
-  assert.equal(smokePosts.length, 4);
+  assert.equal(smokePosts.length, 10);
   for (const call of smokePosts) {
     assert.equal(call.options.body, '{}');
     assert.equal(call.options.headers.authorization, undefined);
@@ -181,7 +181,7 @@ try {
     UI: {
       icon: () => '',
       emptyState: (_icon, title, text) => `<div>${escapeHTML(title)}: ${escapeHTML(text)}</div>`,
-      questionHeadHTML: () => '',
+      questionHeadHTML: q => '<div class="test-marks">' + q.marks[0] + ' / ' + q.marks[1] + '</div>',
       explanationHTML: () => '',
       toast: (message, type) => toasts.push({ message, type })
     }
@@ -224,7 +224,12 @@ try {
         if (name === 'getProfile') callback(null, profilePayload);
         else if (name === 'getMeta') callback(null, { exams: {} });
         else if (name === 'getQuestions') callback(null, {
-          ok: true, exam: 'JEE Main', subject: '', page: 1, limit: 8, hasMore: false, questions: []
+          ok: true, exam: 'JEE Main', subject: '', page: 1, limit: 8, hasMore: false, questions: [{
+            uid: 'jee-main/p1/q-bad-marks', exam: 'JEE Main', year: '2026', paper_id: 'p1', subject: 'Physics',
+            number: '1', type: 'mcq', difficulty: 'Moderate', chapter: 'units',
+            grading: { mode: 'self', answerType: 'choice', answerInferred: false },
+            data: { id: 'q-bad-marks', marks: ['4', -1], question: { text: ['Bad source marks'], options: [] }, solution: {} }
+          }]
         });
         else callback(null, {});
       }
@@ -274,6 +279,9 @@ try {
   assert.equal(elements.get('#tg-diagnostics').classList.contains('hidden'), true);
   assert.equal(elements.get('#tg-diagnostics').innerHTML, '');
   assert.equal(pillLabel.textContent, 'Profile connected');
+  const renderedMarks = elements.get('#tg-list').innerHTML;
+  assert.ok(renderedMarks.includes('<div class="test-marks">1 / 0</div>'), 'legacy fallback accepted non-numeric marks');
+  assert.equal(renderedMarks.includes('NaN'), false);
   assert.equal(warnings.join('\n').includes(SECRET), false);
 
   console.log('Telegram frontend tests passed: minimal bundle, 405 classification/redaction, mocked boot/retry, safe reports, and credential-free routing smoke.');

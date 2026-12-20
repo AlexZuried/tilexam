@@ -7,7 +7,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deriveMiniAppUrl } from './prepare-telegram-deploy.mjs';
 
-const ENDPOINTS = ['getProfile', 'getMeta', 'getQuestions', 'recordAttempt'];
+const ENDPOINTS = [
+  'getProfile', 'getMeta', 'getQuestions', 'getAttempts', 'recordAttempt',
+  'getCatalog', 'getQuestionSet', 'getSessions', 'saveSession', 'recordAttempts'
+];
 
 export async function verifyTelegramMiniApp(baseUrl, fetchImpl = fetch) {
   const request = (url, options = {}) => fetchImpl(url, {
@@ -17,9 +20,12 @@ export async function verifyTelegramMiniApp(baseUrl, fetchImpl = fetch) {
   });
   const page = await request(baseUrl);
   const html = await page.text();
-  if (!page.ok || !html.includes('id="tg-diagnostics"') || !html.includes('dist/tg-diagnostics.js')) {
+  if (!page.ok || !html.includes('id="tg-diagnostics"') || !html.includes('dist/tg-diagnostics.js') ||
+    !html.includes('dist/tg-studio.js') || !html.includes('dist/tg-store.js')) {
     throw new Error(`Static Mini App smoke failed at ${baseUrl} (HTTP ${page.status}); the new same-origin bundle is not being served`);
   }
+  const marking = await request(new URL('marking-schemes.json', baseUrl));
+  if (!marking.ok) throw new Error(`Frontend marking table smoke failed at ${baseUrl} (HTTP ${marking.status})`);
 
   const verified = [];
   for (const endpoint of ENDPOINTS) {

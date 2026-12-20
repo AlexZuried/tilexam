@@ -1,0 +1,125 @@
+#!/usr/bin/env node
+/* Generate the public frontend marking table from the tracked corpus.
+ * Default: write the public frontend JSON and equivalent server-only JS module.
+ * --check: verify both generated files are current. No database credentials,
+ * network calls, writes to corpus shards, or deletes. */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const DATA = path.join(ROOT, 'frontend', 'data');
+const OUTPUT = path.join(ROOT, 'frontend', 'marking-schemes.json');
+const SERVER_OUTPUT = path.join(ROOT, 'backend', 'telegram', 'tgcloud', 'lib', 'marking-schemes.js');
+const check = process.argv.includes('--check');
+const slug = value => String(value).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'untitled';
+const marksOf = q => Array.isArray(q.marks) && q.marks.length === 2 && q.marks.every(Number.isFinite) ? q.marks.map(Number) : [1, 0];
+const keyOf = marks => marks[0] + '|' + marks[1];
+const resolve = relative => {
+  const direct = path.join(ROOT, relative);
+  return fs.existsSync(direct) ? direct : path.join(ROOT, 'frontend', relative);
+};
+
+function* papers() {
+  const manifest = JSON.parse(fs.readFileSync(resolve('data/banks/index.json'), 'utf8'));
+  for (const [exam, years] of Object.entries(manifest.years || {})) {
+    for (const [year, meta] of Object.entries(years)) {
+      const bank = JSON.parse(fs.readFileSync(resolve(meta.file), 'utf8'));
+      for (const paper of ((bank.questions || {})[exam] || {})[year] || []) yield { exam, year, paper };
+    }
+  }
+  for (const name of fs.readdirSync(DATA).sort()) {
+    if (!name.startsWith('general-') || !name.endsWith('.json')) continue;
+    const bank = JSON.parse(fs.readFileSync(path.join(DATA, name), 'utf8'));
+    for (const [exam, years] of Object.entries(bank.questions || {})) {
+      for (const [year, list] of Object.entries(years)) {
+        for (const paper of list || []) yield { exam, year, paper };
+      }
+    }
+  }
+}
+
+function winner(counts) {
+  return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0][0];
+}
+
+const examCounts = new Map();
+const paperRows = [];
+let questions = 0, rawPayloadBytes = 0, slimPayloadBytes = 0;
+for (const { exam, paper } of papers()) {
+  const counts = new Map();
+  const rows = [];
+  for (const [subject, list] of Object.entries(paper.subjects || {})) {
+    for (const q of list || []) {
+      const marks = marksOf(q), key = keyOf(marks);
+      counts.set(key, (counts.get(key) || 0) + 1);
+      if (!examCounts.has(exam)) examCounts.set(exam, new Map());
+      const examCount = examCounts.get(exam);
+      examCount.set(key, (examCount.get(key) || 0) + 1);
+      rows.push({ subject, id: String(q.id), key, marks });
+      questions++;
+      const raw = JSON.stringify(q);
+      const slim = Object.assign({}, q);
+      delete slim.marks; delete slim.chapter; delete slim.type;
+      rawPayloadBytes += Buffer.byteLength(raw);
+      slimPayloadBytes += Buffer.byteLength(JSON.stringify(slim));
+    }
+  }
+  paperRows.push({ exam, paper, counts, rows, defaultKey: winner(counts) });
+}
+
+const schemes = new Map();
+for (const counts of examCounts.values()) for (const key of counts.keys()) {
+  const [correct, wrong] = key.split('|').map(Number);
+  schemes.set(key, [correct, wrong]);
+}
+const examDefaults = {};
+for (const [exam, counts] of Array.from(examCounts.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+  const key = winner(counts);
+  examDefaults[exam] = key;
+  const [correct, wrong] = key.split('|').map(Number);
+  schemes.set(key, [correct, wrong]);
+}
+const paperDefaults = {};
+let exceptionCount = 0;
+for (const row of paperRows.sort((a, b) => (a.exam + '/' + a.paper.id).localeCompare(b.exam + '/' + b.paper.id))) {
+  const examDefault = examDefaults[row.exam];
+  const exceptions = {};
+  for (const question of row.rows) {
+    schemes.set(question.key, question.marks);
+    if (question.key !== row.defaultKey) {
+      exceptions[question.subject + '/' + question.id] = question.key;
+      exceptionCount++;
+    }
+  }
+  if (row.defaultKey !== examDefault || Object.keys(exceptions).length) {
+    const value = {};
+    if (row.defaultKey !== examDefault) value.default = row.defaultKey;
+    if (Object.keys(exceptions).length) value.exceptions = Object.fromEntries(Object.entries(exceptions).sort(([a], [b]) => a.localeCompare(b)));
+    paperDefaults[slug(row.exam) + '/' + row.paper.id] = value;
+  }
+}
+const output = {
+  version: 1,
+  description: 'Public marking rules only. Slim question payloads omit marks; paper defaults and subject/question exceptions preserve mixed scoring.',
+  schemes: Object.fromEntries(Array.from(schemes.entries()).sort(([a], [b]) => a.localeCompare(b))),
+  exams: examDefaults,
+  papers: paperDefaults
+};
+const serialized = JSON.stringify(output) + '\n';
+const serverSerialized = '/* Generated by scripts/turso/build_marking_schemes.mjs; do not edit. */\n' +
+  'export const MARKING_SCHEMES = ' + JSON.stringify(output) + ';\n';
+const outputs = [[OUTPUT, serialized], [SERVER_OUTPUT, serverSerialized]];
+if (check) {
+  const stale = outputs.filter(([file, expected]) => !fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== expected);
+  if (stale.length) {
+    console.error('Generated marking files are stale: ' + stale.map(([file]) => path.relative(ROOT, file)).join(', ') +
+      '. Run node scripts/turso/build_marking_schemes.mjs');
+    process.exit(1);
+  }
+} else {
+  for (const [file, contents] of outputs) fs.writeFileSync(file, contents);
+}
+console.log('Marking table: ' + questions.toLocaleString() + ' questions, ' + schemes.size + ' schemes, ' + Object.keys(paperDefaults).length + ' paper overrides, ' + exceptionCount + ' exceptions.');
+console.log('Frontend JSON: ' + Buffer.byteLength(serialized) + ' bytes; slim question JSON: ' + slimPayloadBytes + ' vs raw ' + rawPayloadBytes + ' bytes (' + (rawPayloadBytes - slimPayloadBytes) + ' bytes payload-only difference; sort columns/indexes excluded).');
+console.log(check ? 'Frontend/server marking tables are current; no files changed.' : 'Wrote frontend/server marking tables; corpus and database were not changed.');

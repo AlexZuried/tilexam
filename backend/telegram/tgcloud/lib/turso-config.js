@@ -50,6 +50,14 @@ export const ACCOUNT_ID_SECRET  = '';
  * token secret. For a local deploy, copy the exact URL printed by tgcloud push. */
 export const MINI_APP_URL      = '';
 
+/* Additive catalog storage is opt-in. "legacy" reads papers/questions and does
+ * not reference the nullable attempt marks/score columns. Before selecting
+ * "normalized", complete the reviewed backup/staging checks, dual-write import,
+ * and additive Serverless migration for telegram_sessions plus attempt
+ * marks/score. Normalized mode then reads the catalog tables and snapshots the
+ * same marking rules used by the frontend. Legacy rows are never deleted. */
+export const QUESTION_STORAGE = 'legacy';
+
 /* True only when tgUser is the configured admin. Count visibility is gated
    on this in every endpoint and handler; with ADMIN_ID empty nobody is an
    admin, so counts stay hidden from everyone. */

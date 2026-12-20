@@ -153,7 +153,7 @@
           number: q.number || (i + 1),
           type: q.type || 'mcq',
           difficulty: q.difficulty || 'Moderate',
-          marks: Array.isArray(q.marks) && q.marks.length === 2 ? q.marks : [1, 0],
+          marks: Array.isArray(q.marks) && q.marks.length === 2 && q.marks.every(Number.isFinite) ? q.marks.map(Number) : [1, 0],
           text: ((q.question && q.question.text) || []).join('\n'),
           images: (q.question && Array.isArray(q.question.images)) ? q.question.images : [],
           options,

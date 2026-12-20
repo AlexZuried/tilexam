@@ -91,16 +91,25 @@ backend/telegram/
 │  └─ 001_text_account_ids_to_integer.sql  # manual TEXT→INTEGER runbook
 └─ tgcloud/
    ├─ endpoints/
-   │  ├─ getQuestions.js      # eight-question Turso feed
+   │  ├─ getQuestions.js      # legacy eight-question Turso feed/fallback
    │  ├─ getMeta.js           # safe profile summary + admin counts
    │  ├─ getProfile.js        # first-visit profile creation + progress
    │  ├─ getAttempts.js       # restore latest attempts for visible questions
    │  ├─ recordAttempt.js     # server-side grading + idempotent persistence
+   │  ├─ recordAttempts.js    # validated batch grading/idempotent replay
+   │  ├─ getCatalog.js        # public exam/subject/chapter/paper metadata
+   │  ├─ getQuestionSet.js    # paginated chapter/paper questions
+   │  ├─ getSessions.js       # verified user's resumable sets
+   │  ├─ saveSession.js       # owned session upsert
    │  └─ getAdminOverview.js  # read-only ADMIN_ID overview
    ├─ handlers/message.js     # /start /practice /help /id /stats
    ├─ lib/
    │  ├─ identity.js          # pure HMAC-SHA256, numeric IDs, XP/level rules
    │  ├─ answers.js           # shared normalization and server grading
+   │  ├─ attempt-validation.js # single/batch input and replay validation
+   │  ├─ catalog.js           # shared filters, views, and deterministic order
+   │  ├─ question-store.js    # legacy/normalized question reads + marking
+   │  ├─ sessions.js          # session normalization and ownership
    │  ├─ users.js             # verified identity + SQLite profile repository
    │  ├─ turso.js             # zero-dependency Turso HTTP pipeline client
    │  └─ turso-config.js      # empty committed template; CI renders a temp copy
@@ -148,14 +157,21 @@ credentials.  This repository does not assume an unverified runtime secret-store
 or Node crypto API; the dedicated server module is the current configuration
 boundary.
 
-### GitHub Actions deployment (automatic on `main`)
+### GitHub Actions migration and deployment (manual, ordered)
 
-`.github/workflows/telegram-deploy.yml` deploys on **every push to `main`** and
-on manual dispatch of `main`. It has no `pull_request` trigger, and the job
-refuses any other ref. Pushing this feature branch does not deploy Telegram;
-merging the workflow into `main` activates automatic deployment, including the
-merge that introduces it. There is deliberately no manual approval gate after
-selection of this automatic trigger, so `main` must remain reviewed/protected.
+`.github/workflows/telegram-migrate.yml` is **manual-dispatch only**. It requires
+the full exact reviewed commit SHA and approval through the protected
+`telegram-schema-migration` environment; it has no push or pull-request trigger.
+`.github/workflows/telegram-deploy.yml` is also manual-dispatch only, refuses
+every ref except `main`, and has no automatic push trigger. Merging a pull
+request therefore does **not** deploy Telegram or apply a schema change.
+
+The required release order is: migration dry-run, exact additive apply, clean
+local verification, then manual deployment and its post-push deployed
+verification. The two workflows share the `telegram-serverless-production`
+concurrency group so they cannot race. Deployment independently repeats the
+local schema check before reading runtime secrets or pushing; an unmigrated
+schema fails closed even if someone dispatches it out of order.
 
 Configure these Actions secret **names** (never paste their values into chat or
 source):
@@ -166,9 +182,16 @@ source):
 - `ADMIN_ID`: the canonical positive numeric Telegram user ID;
 - `ACCOUNT_ID_SECRET`: the random server-only HMAC key, at least 32 UTF-8 bytes.
 
-The job runs the backend and bot-entry regressions, installs exactly
+Only the migration job needs `CLI_ACCESS_TOKEN`; it receives no Turso/runtime
+secrets and cannot change `QUESTION_STORAGE`. Configure required reviewers on
+the `telegram-schema-migration` environment before using it. Apply also requires
+run-specific backup and staging references plus the exact change IDs copied from
+the reviewed dry-run. A `.tgcloud/remote` source snapshot is **not** a
+recoverable database backup.
+
+The deployment job runs the backend and bot-entry regressions, installs exactly
 `@tgcloud/cli@0.3.0` and `esbuild@0.25.0` outside the checkout, and rehearses the
-frontend and deployment against offline mocks. The frontend rehearsal reproduces
+migration, frontend, and deployment against offline mocks. The frontend rehearsal reproduces
 the three Pages 405s, checks diagnostic redaction, and verifies a successful
 retry. The real-CLI rehearsal uses a loopback mock and fake credentials to check
 static prepare/blob uploads, secret redaction, remote-module/schedule
@@ -192,17 +215,54 @@ the fetched revision provides concurrency protection. `npm run tg:push:code` is
 the separate code-only option and leaves static hosting untouched.
 
 After deployment, `scripts/ci/smoke-telegram-mini-app.mjs` fetches the new static
-page and sends empty, unauthenticated POSTs to `getProfile`, `getMeta`,
-`getQuestions`, and `recordAttempt`. Telegram documents HTTP 401 at its initData
-gate, so 401 proves these requests no longer stop at a static host's 405. The
-smoke test sends no token, initData, user ID, or answer and does not print
-response bodies. Copy the exact URL from the push/smoke log into BotFather as
-described in section 1.
+page and marking table, then sends empty, unauthenticated POSTs to all ten Mini
+App routes: profile/metadata, legacy questions and attempt restoration/recording,
+catalog/question-set, session load/save, and batch recording. Telegram documents
+HTTP 401 at its initData gate, so 401 proves these requests no longer stop at a
+static host's 405. The smoke test sends no token, initData, user ID, or answer
+and does not print response bodies. Copy the exact URL from the push/smoke log
+into BotFather as described in section 1.
 
-The workflow never uses `--force` and never runs `tgcloud migrate` or the manual
-SQL runbook. Schema changes remain a separate reviewed operation. Secret
-rotation or an intentional redeploy without a new commit can use manual
-dispatch of `main`.
+Neither workflow uses `--force`, `tgcloud migrate --yes`/`--safe`, or the manual
+SQL runbook. Deployment never applies a migration. The migration runner uses the
+pinned CLI's structured API, repeats the dry-run immediately before apply, and
+requires an exact allowlist of `good` additive changes whose IDs are in the
+reviewed Studio plan hard-coded in the runner. Any other target, warning, manual
+or undocumented change, destructive/type-changing operation, missing ID, extra
+ID, or stale ID stops the run. A clean local postflight is mandatory.
+
+For this Studio revision, the reviewed plan may contain only the additive
+`telegram_sessions` table (including its account/updated index as reported by the
+server) and nullable `telegram_attempts.marks`/`score` columns. Do not assume how
+the server groups a new table's index: copy the actual dry-run IDs. Anything else
+requires a new review. Legacy attempt projections omit `marks`/`score`, but
+Studio's server-side session routes require `telegram_sessions`.
+
+**Operator sequence:**
+
+1. Dispatch `telegram-migrate.yml` in `dry-run` mode with the full dispatched
+   commit SHA. Review the logged IDs/change metadata and the `schema.js` diff;
+   no apply request is made, and anything outside the reviewed additive set exits
+   nonzero. Obtain a recoverable database backup and staging evidence separately.
+2. Dispatch `apply` on the same SHA with those exact IDs and the backup/staging
+   run references. The runner fails before apply if evidence is absent or the
+   live plan differs. It then checks the local schema again and reads
+   `GET /migrate` for visibility. Until `schema.js` is pushed, that GET can show
+   the expected transitional diff against the old deployed schema; it is not yet
+   a clean deployed verification.
+3. Dispatch `verify` on the same SHA. It must report that the database matches
+   local `schema.js`. Do not dispatch deployment, uploads, imports, or other
+   release workflows until this passes.
+4. Dispatch `telegram-deploy.yml` on `main`. Its pre-push local verification must
+   pass, then its targeted code/static push runs. A following
+   `verify-deployed` step requires both the local comparison and `GET /migrate`
+   to be clean before the HTTP smoke test. The migration workflow also offers
+   `verify-deployed` for an independent post-push check.
+
+Secret rotation or an intentional redeploy without a new commit likewise uses
+manual dispatch of `main`, but only after schema verification. No step enables
+normalized question storage, imports the corpus, deletes data, or cuts over
+storage; those require separate explicit approval.
 
 `ADMIN_ID` gates question counts and the read-only admin overview.  It is not a
 browser-local admin login and does not delegate officer/sergeant/vice-commander
@@ -243,7 +303,10 @@ guarded by `isAdmin(ctx.initData.user)` on the server.
   and streak fields.
 - `telegram_attempts`: one row per submitted attempt, with a random client
   attempt ID for idempotent retries, the answer JSON, server grading mode,
-  correctness, XP award, mode, and timestamp.
+  correctness, XP award, mode, timestamp, and nullable marking/score snapshots
+  for normalized-mode idempotent replay.
+- `telegram_sessions`: owned resumable chapter/paper positions and filters;
+  browser caches are only a local-first hint, not proof of account ownership.
 - `app_meta`: the existing bot-local key/value table.
 
 There are no enforced foreign keys in this SQLite environment.  Endpoints enforce
@@ -252,15 +315,18 @@ where available.  Raw SQL does not perform the typed boolean/JSON conversion tha
 table-bound `sdk/db` queries provide; the repository uses table-bound queries for
 those values.
 
-Code deployment and schema migration are separate commands:
+Code deployment and schema migration are separate operations. The approved
+Actions sequence in section 3 is the preferred rollout path. Local read-only
+checks use the same local-versus-deployed distinction:
 
 ```bash
-# Intentional deployment only; neither command is run by the test suite.
-npm run tg:push        # build dist + targeted `tgcloud push tgcloud dist`
-npm run tg:push:code   # optional targeted code-only push; static left untouched
-npm run tg:migrate     # separate review/apply of schema.js to SQLite
+npm run tg:migrate -- --local --dry-run  # review; after apply must show no changes
+npm run tg:push                          # only after clean verification
+npm run tg:migrate -- --dry-run          # after push: deployed GET status
 ```
 
+Do not use `--yes` or `--safe` in automation: the CLI can skip warning/manual
+changes without a failing exit. Use the exact-allowlist Actions runner for apply.
 The combined targeted push retains remote-only modules and schedules while
 updating the declared static bundle. A full `npx tgcloud push` makes the cloud
 mirror the local module set and can delete remote-only modules; noninteractive
@@ -303,6 +369,11 @@ All endpoints receive the verified Telegram context automatically.
 | `getProfile` | `{}` | Creates/refreshes the profile, then returns `profile`, `progress`, and eight recent attempts. |
 | `getAttempts` | `{ questionUids: string[] }` | Latest saved attempt for each requested question belonging to the verified user; restores answers after reopening. |
 | `recordAttempt` | `{ attemptId, questionUid, mode, answer }` | Reloads the question from Turso, grades on the server, stores the attempt, and returns updated progress. |
+| `recordAttempts` | `{ attempts: [...] }` | Validates and grades a bounded batch with the same ownership/idempotency rules; metrics count question fetches only. |
+| `getCatalog` | `{ exam? }` | Returns public corpus metadata for Studio selection without question payloads or profile data. |
+| `getQuestionSet` | `{ mode, exam, subject/chapter or paperId, page?, limit?, filters? }` | Returns 1–10 questions with deterministic ordering and explicit legacy/normalized read metrics. |
+| `getSessions` | `{}` | Returns only the verified user's saved chapter/paper positions. |
+| `saveSession` | `{ sessionId, mode, exam, ..., page, limit }` | Validates and upserts a session owned by the verified user; conflicting ownership is rejected. |
 | `getAdminOverview` | `{}` | Read-only totals/recent safe profile fields; rejects non-admins. |
 
 `recordAttempt` accepts only validated choice, integer, or explicit self-assessment
@@ -343,28 +414,32 @@ in `ideas.md`.
 
 ## 8. Mini App behavior
 
-`frontend/tg.html`, `frontend/src/tg-app.ts`, and
-`frontend/src/tg-diagnostics.ts` provide:
+`frontend/tg.html`, `frontend/src/tg-studio.ts`, `frontend/src/tg-store.ts`,
+`frontend/src/tg-app.ts`, and `frontend/src/tg-diagnostics.ts` provide:
 
-- a mobile practice feed with exam tabs, stable pagination, interactive choice /
-  numeric answers, solution reveal, and explicit self-assessment;
+- a chapter/paper Studio with deterministic catalog ordering, 1–10 question
+  pages, filters, resumable sessions, interactive choice/numeric answers,
+  solution reveal, explicit self-assessment, and verified single/batch grading;
+- the legacy mobile feed as a fallback if Studio cannot initialize, with exam
+  tabs, stable pagination, and the same server-verified attempt boundary;
 - a **My progress** view with Telegram display name/username, automatic account
   ID, approved member number when present, attempts, correct answers, accuracy,
   correct-answer XP, level, streaks, and recent attempts;
 - saved-attempt restoration through `getAttempts`, so closing and reopening the
-  Mini App reloads server-side progress rather than relying on localStorage;
-- a persistent connection panel for profile, metadata, question, restoration,
-  attempt-recording, and admin-overview failures, with retry and copy-report
-  actions; the status pill never claims an unverified save;
+  Mini App reloads server-side progress rather than relying only on localStorage;
+- a persistent connection panel for profile, metadata, catalog/question,
+  restoration, session, attempt-recording, and admin-overview failures, with
+  retry and copy-report actions; the status pill never claims an unverified save;
 - a read-only admin overview only when the verified profile is the configured
   top admin.
 
 The page has no Turso script or credential, no account-ID secret, and no
-`data.js`/static-shard loader (that loader fetches eager question banks). It loads
-only the self-hosted `math.js` renderer for question notation and waits for that
-renderer before the first question paint; this does not fetch question data.
-Outside Telegram, empty `initData` shows the lock screen and makes no endpoint calls.
-There is deliberately no static-question fallback on this gated page.
+`data.js`/static-shard loader (that loader fetches eager question banks). It uses
+only self-hosted scripts/assets, waits for the self-hosted `math.js` renderer
+before question paint, and loads the public `marking-schemes.json` rules for slim
+question display. Neither asset fetches question data. Outside Telegram, empty
+`initData` shows the lock screen and makes no endpoint calls. There is
+deliberately no static-question fallback on this gated page.
 
 ## 9. Admin diagnostics and HTTP 405 runbook
 
@@ -397,6 +472,7 @@ For **HTTP 405**:
 ```bash
 npm run test:telegram
 npm run test:telegram-frontend  # requires the local esbuild dev dependency
+npm run test:telegram-migration # requires the local @tgcloud/cli dev dependency
 npm run test:telegram-deploy    # requires the local @tgcloud/cli dev dependency
 npm run build:telegram          # generates ignored backend/telegram/dist/
 node scripts/ci/check-bank.mjs
@@ -404,13 +480,15 @@ node scripts/turso/upload.mjs --dry-run
 npx -y esbuild frontend/src/*.ts --outdir=/tmp/tilexam-dist
 ```
 
-The deployment rehearsal uses the real CLI against a loopback mock and fake
-credentials in a temporary copy. It checks secret redaction, code-only static
-preservation, combined code+static prepare/blob uploads, remote-only
-module/schedule preservation, revision-conflict failure, and that no migration
-endpoint is called. It does not verify production behavior; the post-deploy
-smoke test in section 3 covers the live same-origin route without user
-credentials.
+The migration and deployment rehearsals use the real CLI against loopback mocks
+and fake credentials in a temporary copy. They check exact-allowlist/evidence
+gates, warning/destructive-change rejection, clean local postflight, distinct
+local/deployed verification, migration-before-push ordering, secret redaction,
+code-only static preservation, combined code+static prepare/blob uploads,
+remote-only module/schedule preservation, and revision-conflict failure. They
+also prove the CLI push itself makes no migration request after the explicit
+fake migration. They do not verify production behavior; the post-deploy smoke
+test in section 3 covers the live same-origin route without user credentials.
 
 The Telegram tests cover HMAC vectors, numeric ID distribution, increasing level
 thresholds, correct-answer-only XP, fail-closed answer grading, profile
@@ -419,9 +497,15 @@ restoration, admin pagination, database-fault handling, and bot-entry URLs using
 in-memory SDK doubles. The frontend test builds the minimal bundle, reproduces
 HTTP 405 for profile/metadata/questions, checks report/console redaction, and
 verifies a mocked successful retry. These suites contact no Telegram, Turso, or
-production data. A real Telegram client and a reviewed staging migration are
-still required before release; local mocks are not a substitute for that
-end-to-end check, including real SDK conflict/transaction behavior.
+production data. Catalog/endpoint suites also cover deterministic ordering,
+legacy/normalized read counts, session ownership, slim-payload restoration,
+single/batch idempotency, and exhaustive frontend/server marking parity across
+31,432 questions. The compiled Studio rehearsal covers chapter/paper startup,
+1–10 settings, next-set caching, account-partitioned private caches, batch score
+snapshots, and stale-response protection. A real Telegram client and a reviewed
+staging migration are still required before release; local mocks are not a
+substitute for that end-to-end check, including real SDK conflict/transaction
+behavior.
 
 ## Rollout boundaries
 
@@ -429,6 +513,7 @@ end-to-end check, including real SDK conflict/transaction behavior.
 | --- | --- |
 | Regular Cloudflare Pages website + Telegram-hosted same-origin Mini App/feed + Turso questions | Same-origin hosting implemented in this working tree; production rollout requires `main` deployment and the BotFather menu update |
 | Automatic numeric Telegram profiles, mobile profile/progress, persistent attempts, correct-answer XP and levels | Implemented in this working tree; not deployed by the tests |
+| Chapter/paper Studio, resumable sessions, additive normalized catalog and marking snapshots | Offline implementation/tests only; `QUESTION_STORAGE='legacy'`; explicit approval, backup, staging, and additive migration required before cutover |
 | Active-time tracking and cosmetic ranks | Dropped for now at the user's direction |
 | Top-admin member-number requests/approval and audited role delegation | Design only — see `ideas.md` |
 | Officer/sergeant/vice-commander RBAC and secure admin-panel enforcement | Later phase — see `ideas.md` |

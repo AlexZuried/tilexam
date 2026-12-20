@@ -100,6 +100,9 @@ jobs:
             --no-audit --no-fund --loglevel=error @tgcloud/cli@0.3.0
           npm install --prefix "$BUILD_INSTALL_DIR" --no-save --ignore-scripts \
             --no-audit --no-fund --loglevel=error esbuild@0.25.0
+          node scripts/ci/test-telegram-migration.mjs --cli-dir \
+            "$CLI_INSTALL_DIR/node_modules/@tgcloud/cli"
           node scripts/ci/test-telegram-deploy.mjs --cli \
             "$CLI_INSTALL_DIR/node_modules/@tgcloud/cli/bin/tgcloud.js"
           node scripts/ci/test-telegram-frontend.mjs --esbuild-module "$ESBUILD_MODULE"
+          node scripts/ci/test-telegram-studio.mjs --esbuild-module "$ESBUILD_MODULE"

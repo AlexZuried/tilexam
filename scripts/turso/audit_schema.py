@@ -88,9 +88,9 @@ QUERIES = {
         """,
     },
     "question_by_uid": {
-        "source": "backend/telegram/tgcloud/endpoints/recordAttempt.js",
+        "source": "backend/telegram/tgcloud/lib/question-store.js::rawQuestionsByUids",
         "args": ("jee-main/jee-main-2025-paper-0/q-1",),
-        "sql": "SELECT data, type FROM questions WHERE uid = ?",
+        "sql": "SELECT uid, data, type, exam, paper_id, subject FROM questions WHERE uid IN (?)",
     },
 }
 

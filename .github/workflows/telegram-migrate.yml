@@ -1,0 +1,124 @@
+name: Telegram Serverless schema migration
+
+# Manual only: never run on a pull_request or push. The exact reviewed SHA and
+# protected environment approval are required before the production CLI token is
+# used. Start with dry-run, then apply the exact IDs from that reviewed plan with
+# backup/staging evidence, then verify. Other deployment workflows must remain
+# blocked until local verification is clean; verify-deployed is for after the
+# schema.js code snapshot has been pushed.
+#
+# Required Actions secret:
+#   CLI_ACCESS_TOKEN -> TGCLOUD_TOKEN (never printed or rendered into source)
+#
+# Required repository configuration:
+#   Protect the `telegram-schema-migration` environment with required reviewers.
+#   Apply also requires run-specific backup_reference and staging_reference
+#   inputs. A CLI .tgcloud/remote source snapshot is NOT a database backup.
+#
+# This job has no Turso credentials and cannot enable normalized QUESTION_STORAGE,
+# import questions, delete data, or cut over storage. It never uses --yes/--safe:
+# the runner accepts only exact IDs from the reviewed Studio additive plan and
+# fails closed on other targets, warnings, manual changes, destructive SQL, or drift.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: dry-run, exact additive apply, local verify, or post-push deployed verify
+        required: true
+        default: dry-run
+        type: choice
+        options: [dry-run, apply, verify, verify-deployed]
+      reviewed_sha:
+        description: Full 40-character commit SHA to review and run; must equal the dispatched ref SHA
+        required: true
+        type: string
+      change_ids:
+        description: Apply only — exact comma/newline-separated IDs copied from the reviewed dry-run
+        required: false
+        type: string
+      backup_reference:
+        description: Apply only — reviewed recoverable database backup/run reference (not a source snapshot)
+        required: false
+        type: string
+      staging_reference:
+        description: Apply only — reviewed staging migration and verification run reference
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # Shared with telegram-deploy.yml so migration and deployment cannot race.
+  group: telegram-serverless-production
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: github.event_name == 'workflow_dispatch'
+    environment: telegram-schema-migration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TG_CLOUD_API_URL: https://cloud.telegram.org
+      TGCLOUD_BETA: ''
+      TGCLOUD_DEBUG: ''
+      TGCLOUD_ALLOW_LOOPBACK: ''
+      FORCE_COLOR: '0'
+    steps:
+      - name: Require the exact reviewed dispatch revision
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          if [[ ! "$REVIEWED_SHA" =~ ^[0-9a-f]{40}$ ]] || [[ "$REVIEWED_SHA" != "$GITHUB_SHA" ]]; then
+            echo "reviewed_sha must be the full SHA of the dispatched ref" >&2
+            exit 1
+          fi
+
+      - name: Checkout the exact reviewed revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.reviewed_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+
+      - name: Install the pinned CLI outside the checkout
+        run: |
+          CLI_INSTALL_DIR="$RUNNER_TEMP/tgcloud-cli-migration"
+          CLI_DIR="$CLI_INSTALL_DIR/node_modules/@tgcloud/cli"
+          npm install --prefix "$CLI_INSTALL_DIR" --no-save --ignore-scripts \
+            --no-audit --no-fund --loglevel=error @tgcloud/cli@0.3.0
+          installed="$(node -p "require(process.env.CLI_DIR + '/package.json').version")"
+          if [ "$installed" != "0.3.0" ]; then
+            echo "Unexpected migration CLI version; refusing to continue" >&2
+            exit 1
+          fi
+          echo "CLI_DIR=$CLI_DIR" >> "$GITHUB_ENV"
+
+      - name: Rehearse migration safety against offline mocks
+        run: node scripts/ci/test-telegram-migration.mjs --cli-dir "$CLI_DIR"
+
+      - name: Run the approved schema mode
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.CLI_ACCESS_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          CHANGE_IDS: ${{ inputs.change_ids }}
+          MIGRATION_BACKUP_REFERENCE: ${{ inputs.backup_reference }}
+          MIGRATION_STAGING_REFERENCE: ${{ inputs.staging_reference }}
+        run: |
+          umask 077
+          args=(--cli-dir "$CLI_DIR" --project-dir "$GITHUB_WORKSPACE/backend/telegram")
+          case "$MODE" in
+            dry-run) args+=(--dry-run) ;;
+            apply) args+=(--apply --allow-ids "$CHANGE_IDS") ;;
+            verify) args+=(--verify) ;;
+            verify-deployed) args+=(--verify-deployed) ;;
+            *) echo "Unknown migration mode" >&2; exit 1 ;;
+          esac
+          node scripts/ci/migrate-telegram-schema.mjs "${args[@]}"

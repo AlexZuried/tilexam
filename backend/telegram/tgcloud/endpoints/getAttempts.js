@@ -5,13 +5,11 @@
 import { db, EndpointError } from 'sdk';
 import { and, desc, eq, inArray } from 'sdk/db';
 import { telegramAttempts } from '../schema.js';
-import { configured, query } from '../lib/turso.js';
-import { normalizeAnswer, withQuestionType } from '../lib/answers.js';
-import { ensureTelegramProfile, requireTelegramUser } from '../lib/users.js';
-
-function parseData(value) {
-  try { return JSON.parse(value); } catch (error) { return null; }
-}
+import { configured } from '../lib/turso.js';
+import { normalizeAnswer } from '../lib/answers.js';
+import { rawQuestionsByUids } from '../lib/question-store.js';
+import { validMarks } from '../lib/marking.js';
+import { attemptProjection, ensureTelegramProfile, requireTelegramUser } from '../lib/users.js';
 
 export default async function (input, ctx) {
   const { user, chat } = requireTelegramUser(ctx);
@@ -21,7 +19,7 @@ export default async function (input, ctx) {
   }
   const questionUids = Array.from(new Set(uids));
   const profile = await ensureTelegramProfile(user, chat);
-  const rows = await db.select().from(telegramAttempts)
+  const rows = await db.select(attemptProjection()).from(telegramAttempts)
     .where(and(
       eq(telegramAttempts.accountId, profile.accountId),
       inArray(telegramAttempts.questionUid, questionUids)
@@ -34,19 +32,20 @@ export default async function (input, ctx) {
   });
 
   const keys = new Map();
-  if (configured() && latest.size) {
-    const placeholders = questionUids.map(() => '?').join(',');
-    const result = await query('SELECT uid, data, type FROM questions WHERE uid IN (' + placeholders + ')', questionUids);
-    result.rows.forEach(row => {
-      const raw = withQuestionType(parseData(row[1]), row[2]);
-      if (raw) {
-        const normalized = normalizeAnswer(raw);
-        keys.set(row[0], {
-          correctLabels: normalized.correctLabels,
-          answerInferred: normalized.answerInferred,
-          answerText: normalized.answerText
-        });
-      }
+  // New attempts already snapshot their key. Only legacy rows with missing
+  // snapshots need a Turso fallback read; do not re-fetch every answer key.
+  const missingKeyUids = Array.from(latest.values()).filter(row =>
+    !Array.isArray(row.correctLabels) || row.answerInferred == null || row.answerText == null
+  ).map(row => row.questionUid);
+  if (configured() && missingKeyUids.length) {
+    const questions = await rawQuestionsByUids(missingKeyUids);
+    questions.forEach((raw, uid) => {
+      const normalized = normalizeAnswer(raw);
+      keys.set(uid, {
+        correctLabels: normalized.correctLabels,
+        answerInferred: normalized.answerInferred,
+        answerText: normalized.answerText
+      });
     });
   }
 
@@ -54,7 +53,7 @@ export default async function (input, ctx) {
     ok: true,
     attempts: Array.from(latest.entries()).map(([questionUid, row]) => {
       const key = keys.get(questionUid) || { correctLabels: [], answerInferred: false, answerText: '' };
-      return {
+      const view = {
         questionUid,
         id: row.id,
         answer: row.answer,
@@ -68,6 +67,10 @@ export default async function (input, ctx) {
         mode: row.mode || 'practice',
         createdAt: Number(row.createdAt) || 0
       };
+      const marks = validMarks(row.marks);
+      if (marks) view.marks = marks;
+      if (row.score != null && Number.isFinite(Number(row.score))) view.score = Number(row.score);
+      return view;
     })
   };
 }

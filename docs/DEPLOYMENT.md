@@ -91,21 +91,24 @@ node scripts/turso/upload.mjs                 # full corpus upsert (idempotent)
 The Telegram backend (see `docs/telegram.md`) reads questions from Turso and
 stores Telegram profiles/attempts/XP/levels in Serverless SQLite. Keep all
 Turso tokens and the account-ID secret server-side only; the Mini App receives
-no database credentials.  Apply the additive Serverless schema only through an
-explicit reviewed `npx tgcloud migrate` operation.
+no database credentials. Apply the additive Serverless schema only through the
+explicit reviewed, exact-allowlist migration workflow after backup/staging
+review.
 
 ### Telegram Actions automation
 
-`.github/workflows/telegram-deploy.yml` automatically deploys the backend on
-every push to `main` (and on manual dispatch of `main`), using the Actions
-secrets `CLI_ACCESS_TOKEN`, `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `ADMIN_ID`,
-and `ACCOUNT_ID_SECRET`. It maps the first to the CLI-required `TGCLOUD_TOKEN`,
-renders runtime configuration only in runner temp, and runs targeted
-`tgcloud push tgcloud` without `--force`. Remote-only modules/static/schedules
-are retained and no migration command runs. There is no PR trigger or manual
-approval gate after selection of automatic deployment; merging the workflow into
-`main` activates it. See `docs/telegram.md` §3 for the security and rollout
-boundaries and the offline rehearsal.
+`.github/workflows/telegram-migrate.yml` and `telegram-deploy.yml` are both
+manual-dispatch only; merging or pushing does not deploy or migrate. Run the
+migration dry-run/apply/local-verify sequence first, then dispatch deployment on
+`main`. Deployment uses `CLI_ACCESS_TOKEN`, `TURSO_DATABASE_URL`,
+`TURSO_AUTH_TOKEN`, `ADMIN_ID`, and `ACCOUNT_ID_SECRET`, maps the first to
+`TGCLOUD_TOKEN`, renders runtime configuration only in runner temp, and runs
+targeted `tgcloud push tgcloud dist` without `--force`. Remote-only
+modules/static/schedules are retained and deployment never applies a migration.
+Read-only local schema verification gates the push, and local plus `GET /migrate`
+verification follows it. The migration job receives only the CLI token and
+requires exact-SHA/environment approval. See `docs/telegram.md` §3 for the full
+operator sequence, evidence requirements, and offline rehearsals.
 
 ## 5. Fonts + KaTeX (already self-hosted)
 
