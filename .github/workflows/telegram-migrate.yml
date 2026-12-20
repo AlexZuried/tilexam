@@ -92,6 +92,7 @@ jobs:
         run: |
           CLI_INSTALL_DIR="$RUNNER_TEMP/tgcloud-cli-migration"
           CLI_DIR="$CLI_INSTALL_DIR/node_modules/@tgcloud/cli"
+          export CLI_INSTALL_DIR CLI_DIR
           npm install --prefix "$CLI_INSTALL_DIR" --no-save --ignore-scripts \
             --no-audit --no-fund --loglevel=error @tgcloud/cli@0.3.0
           installed="$(node -p "require(process.env.CLI_DIR + '/package.json').version")"
