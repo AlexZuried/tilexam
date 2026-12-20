@@ -250,13 +250,15 @@ const sessionInput = { sessionId: 'session_0001', mode: 'chapter', exam: 'JEE Ma
 const saved = await saveSession(sessionInput, ctx);
 assert.equal(saved.session.position, 10);
 assert.equal(saved.session.page, 2);
+assert.equal(saved.session.index, 0, 'legacy page-start sessions should resume at the first question');
 assert.equal(saved.session.questionType, 'mcq');
-await saveSession(Object.assign({}, sessionInput, { page: 3 }), ctx);
+await saveSession(Object.assign({}, sessionInput, { page: 3, index: 4 }), ctx);
 assert.equal(legacy.sessionRows.length, 1, 'session upsert duplicated a row');
 const restored = await getSessions({}, ctx);
 assert.equal(restored.sessions.length, 1);
-assert.equal(restored.sessions[0].position, 20);
+assert.equal(restored.sessions[0].position, 24);
 assert.equal(restored.sessions[0].page, 3);
+assert.equal(restored.sessions[0].index, 4, 'exact-question offset did not survive server restoration');
 legacy.context.__accountId = 43;
 await assert.rejects(saveSession(sessionInput, ctx), error => error.parameters && error.parameters.code === 'SESSION_CONFLICT');
 await assert.rejects(saveSession(Object.assign({}, sessionInput, { sessionId: 'bad' }), ctx), error => error.parameters && error.parameters.code === 'INVALID_SESSION');

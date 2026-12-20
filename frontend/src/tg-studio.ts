@@ -11,18 +11,23 @@
   const { $, escapeHTML } = MX;
   const { icon, emptyState, questionHeadHTML, explanationHTML, toast } = MX.UI;
   const state: any = {
-    view: 'practice', mode: 'chapter', exam: 'JEE Main', subject: '', chapter: '', paperId: '',
-    year: '', type: '', questionType: '', page: 1, limit: store.loadSettings().pageSize,
+    view: 'exams', mode: 'chapter', exam: 'JEE Main', subject: '', chapter: '', paperId: '',
+    year: '', type: '', questionType: '', search: '', routeKey: '', routePending: false, booted: false,
+    page: 1, index: 0, limit: store.loadSettings().pageSize,
     settings: store.loadSettings(), catalog: [], catalogStorage: 'legacy', selection: null,
     sessionId: '', sessions: store.loadSessions(), questions: [], hasMore: false,
     profile: null, progress: null, recent: [], profileError: '', profileFromCache: false,
-    diagnostics: {}, loading: false, lastRead: { roundTrips: 0, fromCache: false }
+    diagnostics: {}, loading: false, loadError: '', lastRead: { roundTrips: 0, fromCache: false },
+    introActive: false, introScene: 0
   };
   const current = new Map<string, any>();
   let feedSequence = 0;
   let sessionSaveSequence = 0;
   let sessionSaveTimer: any = null;
   let wired = false;
+  let wiredIntro = false;
+  let introTimers: any[] = [];
+  let introPreviousFocus: any = null;
 
   function node(id: string): any { return $('#' + id); }
   function html(id: string, value: string) { const element = node(id); if (element) element.innerHTML = value; }
@@ -41,6 +46,71 @@
     catch (e) { return 'Recently'; }
   }
   function formatProfileDate(seconds: number): string { return formatTime(Number(seconds) * 1000); }
+
+  /* ---------- Skippable, reduced-motion-aware welcome ---------- */
+  function introSeen(): boolean {
+    try { return window.localStorage.getItem('tilexam.tg.v1.introSeen') === '1'; }
+    catch (e) { return false; }
+  }
+  function setIntroScene(index: number) {
+    state.introScene = index;
+    const overlay = node('tg-studio-intro');
+    if (overlay) overlay.setAttribute('data-scene', String(index));
+    if (overlay && typeof overlay.querySelectorAll === 'function') {
+      overlay.querySelectorAll('[data-intro-scene]').forEach((scene: any, sceneIndex: number) => {
+        const active = sceneIndex === index;
+        scene.classList.toggle('is-active', active);
+        scene.setAttribute('aria-hidden', active ? 'false' : 'true');
+      });
+    }
+  }
+  function introTimer(callback: () => void, delay: number) {
+    const timer: any = setTimeout(callback, delay);
+    // Node-based offline DOM tests must not be kept alive by preview timers.
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    introTimers.push(timer);
+  }
+  function startIntro(replay = false) {
+    if (state.introActive || (!replay && introSeen())) return;
+    state.introActive = true;
+    introPreviousFocus = document.activeElement || null;
+    show('tg-studio-intro', true);
+    if (document.body.classList) document.body.classList.add('tg-intro-open');
+    const reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    setIntroScene(reduced ? 2 : 0);
+    const skip = node('tg-studio-intro-skip');
+    if (skip && typeof skip.focus === 'function') skip.focus();
+    if (!reduced) {
+      introTimer(() => { if (state.introActive) setIntroScene(1); }, 2400);
+      introTimer(() => { if (state.introActive) setIntroScene(2); }, 4800);
+      introTimer(() => dismissIntro(), 7200);
+    }
+  }
+  function dismissIntro() {
+    if (!state.introActive) return;
+    state.introActive = false;
+    introTimers.forEach(timer => clearTimeout(timer)); introTimers = [];
+    show('tg-studio-intro', false);
+    if (document.body.classList) document.body.classList.remove('tg-intro-open');
+    try { window.localStorage.setItem('tilexam.tg.v1.introSeen', '1'); } catch (e) { /* optional preference */ }
+    if (introPreviousFocus && typeof introPreviousFocus.focus === 'function') introPreviousFocus.focus();
+    introPreviousFocus = null;
+  }
+  function wireIntro() {
+    if (wiredIntro) return; wiredIntro = true;
+    const overlay = node('tg-studio-intro');
+    // The whole surface is intentionally a skip target, not just the button.
+    overlay.addEventListener('click', () => dismissIntro());
+    overlay.addEventListener('keydown', (event: any) => {
+      if (event.key === 'Escape' || event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault(); dismissIntro();
+      } else if (event.key === 'Tab') {
+        event.preventDefault();
+        const skip = node('tg-studio-intro-skip'); if (skip && skip.focus) skip.focus();
+      }
+    });
+    node('tg-studio-replay-intro').addEventListener('click', () => startIntro(true));
+  }
 
   /* ---------- Safe Telegram endpoint boundary ---------- */
   function friendlyError(error: any): string {
@@ -131,20 +201,29 @@
       ' Turso pipeline round trips · ' + value.questionsReceived + ' questions received.<small>Round trips count backend HTTP pipelines, not Telegram/Turso internal billed row reads. Cached pages report 0 new round trips.</small>');
   }
 
-  /* ---------- Catalog and selection ---------- */
+  /* ---------- Link-first catalog and selection ---------- */
   function examView(): any { return state.catalog.find((exam: any) => exam.name === state.exam) || null; }
+  function currentExam(): any { return examView() || state.catalog[0] || null; }
+  function slug(value: any): string {
+    return MX.slugify ? MX.slugify(String(value || '')) : String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  }
   function renderMode() {
     html('tg-studio-mode', [
-      { id: 'chapter', icon: '🧭', title: 'Chapter-wise', text: 'Subject → chapter → newest year and shift' },
-      { id: 'paper', icon: '📄', title: 'Paper-wise', text: 'Full papers → newest date and shift first' }
-    ].map(mode => '<button type="button" class="tg-mode-card' + (state.mode === mode.id ? ' is-active' : '') +
-      '" data-studio-mode="' + mode.id + '" aria-pressed="' + (state.mode === mode.id) + '"><span>' + mode.icon + '</span><strong>' + mode.title + '</strong><small>' + mode.text + '</small></button>').join(''));
+      { id: 'chapter', title: 'Chapters', text: 'Sections with chapters inline' },
+      { id: 'paper', title: 'Papers', text: 'Complete papers by year' }
+    ].map(mode => '<button type="button" class="tg-browse-tab' + (state.mode === mode.id ? ' is-active' : '') +
+      '" data-studio-mode="' + mode.id + '" aria-pressed="' + (state.mode === mode.id) + '"><strong>' + mode.title +
+      '</strong><small>' + mode.text + '</small></button>').join(''));
   }
   function renderExams() {
     html('tg-studio-exams', state.catalog.length ? state.catalog.map((exam: any) =>
-      '<button class="tg-exam-tab' + (exam.name === state.exam ? ' is-active' : '') + '" type="button" role="tab" data-studio-exam="' + escapeHTML(exam.name) +
-      '" aria-selected="' + (exam.name === state.exam) + '">' + escapeHTML(exam.name) + '<small>' + Number(exam.paperCount || 0) + ' papers</small></button>').join('') :
-      '<span class="muted small">Loading available exams…</span>');
+      '<article class="tg-exam-card"><a class="tg-exam-card-link" href="#' + pathFor({ view: 'catalog', mode: 'chapter', exam: exam.name }) +
+      '" data-studio-exam="' + escapeHTML(exam.name) + '" data-studio-mode="chapter"><span class="tg-exam-card-head"><span class="tg-exam-mark">' +
+      escapeHTML(exam.name.slice(0, 1)) + '</span><span class="tg-exam-card-title"><strong>' + escapeHTML(exam.name) + '</strong><small>Previous-year questions & papers</small></span></span>' +
+      '<span class="tg-exam-stats"><span><strong>' + Number(exam.questionCount || 0).toLocaleString() + '</strong> questions</span><span><strong>' +
+      Number(exam.paperCount || 0) + '</strong> papers</span><span><strong>' + (exam.subjects || []).length + '</strong> sections</span></span>' +
+      '<span class="tg-exam-card-action">Explore ' + escapeHTML(exam.name) + ' ' + icon('arrowRight', 17) + '</span></a></article>').join('') :
+      '<div class="tg-catalog-loading"><span class="tg-spinner"></span><p>Loading exams…</p></div>');
   }
   function selectOptions(values: any[], selected: string, allLabel: string): string {
     return '<option value="">' + escapeHTML(allLabel) + '</option>' + values.map(value => {
@@ -153,68 +232,203 @@
     }).join('');
   }
   function renderFilters() {
-    const exam = examView();
-    if (!exam) { html('tg-studio-filters', ''); return; }
+    const exam = currentExam();
+    if (!exam || state.view === 'exams') { html('tg-studio-filters', ''); return; }
     const years = (exam.years || []).map((year: any) => ({ value: year.year, label: year.year + ' · ' + year.paperCount + ' papers' }));
     const types = Array.from(new Set((exam.papers || []).map((paper: any) => paper.type).filter(Boolean))).sort();
     const questionTypes = (exam.types || []).map((type: any) => ({ value: type.name, label: prettySlug(type.name) + ' · ' + Number(type.questionCount || 0) }));
-    let content = '<label><span>Year</span><select class="input" data-studio-filter="year">' + selectOptions(years, state.year, 'All years') + '</select></label>' +
-      '<label><span>Paper type</span><select class="input" data-studio-filter="type">' + selectOptions(types, state.type, 'All paper types') + '</select></label>' +
-      '<label><span>Question type</span><select class="input" data-studio-filter="questionType">' + selectOptions(questionTypes, state.questionType, 'All question types') + '</select></label>';
-    if (state.mode === 'paper') {
-      const subjects = (exam.subjects || []).map((subject: any) => ({ value: subject.name, label: subject.name + ' · ' + Number(subject.questionCount || 0) }));
-      content += '<label><span>Subject</span><select class="input" data-studio-filter="subject">' + selectOptions(subjects, state.subject, 'All subjects') + '</select></label>';
+    html('tg-studio-filters', '<div class="tg-filter-head"><strong>Filter this catalog</strong><button type="button" class="tg-text-button" data-studio-action="clear-filters">Clear all</button></div><div class="tg-filter-grid">' +
+      '<label><span>Year</span><select class="input" data-studio-filter="year" aria-label="Filter by year">' + selectOptions(years, state.year, 'All years') + '</select></label>' +
+      (state.mode === 'chapter' ? '<label><span>Question type</span><select class="input" data-studio-filter="questionType" aria-label="Filter by question type">' + selectOptions(questionTypes, state.questionType, 'All question types') + '</select></label>' :
+      '<label><span>Paper type</span><select class="input" data-studio-filter="type" aria-label="Filter by paper type">' + selectOptions(types, state.type, 'All paper types') + '</select></label>') +
+      '</div><p class="tg-filter-note">Filters are applied when you open a chapter or paper.</p>');
+  }
+  function pathFor(selection: any): string {
+    if (selection.view === 'exams') return 'exams';
+    const paper = selection.mode === 'paper';
+    const parts = [paper ? 'papers' : 'chapters', slug(selection.exam || state.exam)];
+    if (paper) {
+      if (selection.year) parts.push(String(selection.year));
+      if (selection.paperId) parts.push(slug(selection.paperId));
+    } else {
+      if (selection.subject) parts.push(slug(selection.subject));
+      if (selection.chapter) parts.push(slug(selection.chapter));
     }
-    html('tg-studio-filters', content);
+    const query: string[] = [];
+    if (selection.year && !paper) query.push('year=' + encodeURIComponent(selection.year));
+    if (selection.type && paper) query.push('type=' + encodeURIComponent(selection.type));
+    if (selection.questionType && !paper) query.push('questionType=' + encodeURIComponent(selection.questionType));
+    return parts.join('/') + (query.length ? '?' + query.join('&') : '');
+  }
+  function queryValue(query: string, key: string): string {
+    const pair = String(query || '').split('&').map(part => part.split('=')).find(parts => parts[0] === key);
+    if (!pair) return '';
+    try { return decodeURIComponent((pair[1] || '').replace(/\+/g, ' ')); } catch (e) { return ''; }
+  }
+  function currentExamBySlug(value: string): any { return state.catalog.find((exam: any) => slug(exam.name) === value) || null; }
+  function findChapter(exam: any, subjectName: string, key: string): any {
+    for (const subject of (exam && exam.subjects) || []) {
+      if (subjectName && subject.name !== subjectName) continue;
+      for (const unit of subject.units || []) {
+        const chapter = (unit.chapters || []).find((item: any) => item.key === key || slug(item.key) === key);
+        if (chapter) return chapter;
+      }
+    }
+    return null;
+  }
+  function readRoute(): any {
+    const raw = String(window.location.hash || '').replace(/^#\/?/, '');
+    if (!raw || raw === 'exams') return { view: 'exams' };
+    const split = raw.split('?'), path = split[0].split('/').filter(Boolean);
+    const mode = path[0] === 'papers' ? 'paper' : path[0] === 'chapters' ? 'chapter' : '';
+    if (!mode || path.length < 2) return null;
+    const exam = currentExamBySlug(path[1]);
+    if (!exam) return null;
+    const yearQuery = queryValue(split[1], 'year');
+    const route: any = { view: 'catalog', mode, exam: exam.name, subject: '', chapter: '', paperId: '',
+      year: /^\d{4}$/.test(yearQuery) ? yearQuery : '', type: queryValue(split[1], 'type'), questionType: queryValue(split[1], 'questionType').toLowerCase() };
+    if (!['online', 'offline', 'practice', 'other'].includes(route.type)) route.type = '';
+    if (route.questionType && !(exam.types || []).some((type: any) => String(type.name).toLowerCase() === route.questionType)) route.questionType = '';
+    if (mode === 'chapter') {
+      if (path.length > 4) return null;
+      if (path[2]) {
+        const subject = (exam.subjects || []).find((item: any) => slug(item.name) === path[2]);
+        if (!subject) return null;
+        route.subject = subject.name;
+      }
+      if (path[3]) {
+        const chapter = findChapter(exam, route.subject, path[3]);
+        if (!chapter) return null;
+        route.chapter = chapter.key; route.view = 'practice';
+        if (!route.subject) {
+          const owner = (exam.subjects || []).find((subject: any) => (subject.units || []).some((unit: any) => (unit.chapters || []).some((item: any) => item.key === chapter.key)));
+          route.subject = owner ? owner.name : '';
+        }
+      }
+    } else {
+      let paperPart = '';
+      if (path[2] && /^\d{4}$/.test(path[2])) { route.year = path[2]; paperPart = path[3] || ''; if (path.length > 4) return null; }
+      else { paperPart = path[2] || ''; if (path.length > 3) return null; }
+      if (paperPart) {
+        const paper = (exam.papers || []).find((item: any) => slug(item.paperId) === paperPart);
+        if (!paper || (route.year && String(paper.year) !== route.year)) return null;
+        route.paperId = paper.paperId; route.year = paper.year; route.view = 'practice';
+      }
+    }
+    return route;
+  }
+  function navigate(selection: any, start = false) {
+    const next = Object.assign({ view: state.view, mode: state.mode, exam: state.exam, subject: state.subject, chapter: state.chapter,
+      paperId: state.paperId, year: state.year, type: state.type, questionType: state.questionType }, selection);
+    if (next.mode !== state.mode || next.exam !== state.exam) {
+      next.subject = selection.subject || ''; next.chapter = selection.chapter || ''; next.paperId = selection.paperId || '';
+      next.year = selection.year || ''; next.type = selection.type || ''; next.questionType = selection.questionType || '';
+    }
+    next.view = selection.view || ((next.chapter || next.paperId) ? 'practice' : 'catalog');
+    if (next.view === 'exams') {
+      next.subject = ''; next.chapter = ''; next.paperId = ''; next.year = ''; next.type = ''; next.questionType = '';
+    }
+    clearAttempt();
+    Object.assign(state, next, { page: 1, index: 0, search: '' });
+    const hash = '#' + pathFor(next); state.routeKey = hash;
+    if (window.location.hash !== hash) {
+      try {
+        if (window.history && typeof window.history.pushState === 'function') window.history.pushState(null, '', hash);
+        else window.location.hash = hash;
+      } catch (e) { window.location.hash = hash; }
+    }
+    renderCatalogAll();
+    if (start || next.view === 'practice') startSelection(1, 0);
+    else { try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { window.scrollTo(0, 0); } }
+  }
+  function applyRoute() {
+    const hash = String(window.location.hash || '');
+    if (hash === state.routeKey) return;
+    const raw = hash.replace(/^#\/?/, '');
+    if (!state.catalog.length && raw && raw !== 'exams') return;
+    const route = readRoute();
+    clearAttempt();
+    if (!route) {
+      Object.assign(state, { view: 'exams', subject: '', chapter: '', paperId: '', year: '', type: '', questionType: '', search: '', routeKey: hash });
+      renderCatalogAll(); return;
+    }
+    Object.assign(state, { subject: '', chapter: '', paperId: '', year: '', type: '', questionType: '', search: '' }, route,
+      { routeKey: hash, page: 1, index: 0 });
+    state.routePending = route.view === 'practice';
+    renderCatalogAll();
+    if (state.booted && state.routePending) { state.routePending = false; startSelection(1, 0); }
   }
   function clearAttempt() {
-    // Invalidate an in-flight response even when the user only closes/changes
-    // the selector; an old page must never paint into a cleared/newer set.
-    feedSequence++; state.loading = false;
+    // Invalidate an in-flight response even when the user only changes screens;
+    // an old page must never paint into a cleared or newer selection.
+    feedSequence++; state.loading = false; state.loadError = '';
     state.selection = null; state.sessionId = ''; state.questions = []; current.clear();
-    state.page = 1; state.hasMore = false;
+    state.page = 1; state.index = 0; state.hasMore = false;
     show('tg-studio-question-area', false);
   }
-  function renderCatalog() {
-    const exam = examView();
-    const chapterMode = state.mode === 'chapter';
-    html('tg-studio-catalog-title', chapterMode ? 'Choose a subject and chapter' : 'Choose a paper');
-    html('tg-studio-catalog-subtitle', chapterMode ? 'One scoped entry per chapter · latest year first' : 'Newest date and shift first · date, shift, and type shown on every paper');
-    if (!exam) { html('tg-studio-catalog', '<div class="tg-loading-card"><span class="tg-spinner"></span><p>Loading catalog metadata…</p></div>'); return; }
-    if (chapterMode) {
-      if (!state.subject) {
-        html('tg-studio-catalog', '<div class="tg-subject-grid">' + (exam.subjects || []).map((subject: any) =>
-          '<button type="button" class="tg-subject-card" data-subject-choice="' + escapeHTML(subject.name) + '"><span>📚</span><strong>' + escapeHTML(subject.name) +
-          '</strong><small>' + Number(subject.questionCount || 0).toLocaleString() + ' questions · ' + (subject.units || []).length + ' units</small></button>').join('') + '</div>');
-        return;
-      }
-      const subject = (exam.subjects || []).find((item: any) => item.name === state.subject);
-      if (!subject) { state.subject = ''; renderCatalog(); return; }
-      const unique = new Map<string, any>();
-      (subject.units || []).forEach((unit: any) => (unit.chapters || []).forEach((chapter: any) => {
-        if (!unique.has(chapter.key)) unique.set(chapter.key, Object.assign({}, chapter, { unit: unit.name }));
-      }));
-      const chapters = Array.from(unique.values()).sort((a, b) => (Number(b.latestYear) || 0) - (Number(a.latestYear) || 0) || a.name.localeCompare(b.name));
-      html('tg-studio-catalog', '<button type="button" class="btn btn--ghost btn--sm tg-back-button" data-subject-back>← All subjects</button>' +
-        '<div class="tg-selected-subject"><strong>' + escapeHTML(subject.name) + '</strong><span>' + chapters.length + ' chapters</span></div>' +
-        '<div class="tg-chapter-list">' + chapters.map((chapter: any) =>
-          '<button type="button" class="tg-chapter-card" data-chapter-choice="' + escapeHTML(chapter.key) + '"><span class="tg-chapter-arrow">→</span><span><strong>' + escapeHTML(chapter.name) +
-          '</strong><small>' + escapeHTML(chapter.unit || 'General') + ' · ' + Number(chapter.questionCount || 0).toLocaleString() + ' questions</small></span><span class="tg-year-badge">' + escapeHTML(chapter.latestYear || '—') + '</span></button>').join('') + '</div>');
-      return;
-    }
+  function chapterCardHTML(chapter: any, subject: any): string {
+    const latest = chapter.latestYear || (chapter.years || [])[0] || '';
+    const yearCount = (chapter.years || []).length;
+    return '<a class="tg-chapter-link" href="#' + pathFor({ mode: 'chapter', exam: state.exam, subject: subject.name, chapter: chapter.key, year: state.year, questionType: state.questionType }) +
+      '" data-chapter-choice="' + escapeHTML(chapter.key) + '" data-chapter-subject="' + escapeHTML(subject.name) + '"><span class="tg-chapter-link-icon">' + icon('book', 19) + '</span>' +
+      '<span class="tg-chapter-link-copy"><strong>' + escapeHTML(chapter.name) + '</strong><small>' + (latest ? 'Latest ' + escapeHTML(latest) + ' · ' : '') +
+      Number(chapter.questionCount || 0).toLocaleString() + ' questions' + (yearCount > 1 ? ' · ' + yearCount + ' years' : '') + '</small></span><span class="tg-link-arrow">' + icon('arrowRight', 16) + '</span></a>';
+  }
+  function renderChapterCatalog(exam: any): string {
+    const query = String(state.search || '').trim().toLowerCase();
+    const summary = '<div class="tg-catalog-tools"><label class="tg-search"><span class="sr-only">Search chapters</span>' + icon('search', 18) + '<input type="search" value="' + escapeHTML(state.search || '') +
+      '" data-studio-search placeholder="Search chapters or sections" autocomplete="off"></label></div>';
+    const subjects = (exam.subjects || []).filter((subject: any) => !state.subject || subject.name === state.subject).map((subject: any) => {
+      const seen = new Set<string>();
+      const units = (subject.units || []).map((unit: any) => ({ name: unit.name, chapters: (unit.chapters || []).filter((chapter: any) => {
+        const haystack = (chapter.name + ' ' + subject.name + ' ' + unit.name).toLowerCase();
+        if (query && !haystack.includes(query)) return false;
+        if (seen.has(chapter.key)) return false;
+        seen.add(chapter.key); return true;
+      }) })).filter((unit: any) => unit.chapters.length);
+      return { subject, units };
+    }).filter((entry: any) => entry.units.length);
+    if (!subjects.length) return summary + emptyState('search', 'No chapters found', 'Try another chapter name or section.');
+    const shown = subjects.reduce((sum: number, entry: any) => sum + entry.units.reduce((inner: number, unit: any) => inner + unit.chapters.length, 0), 0);
+    return summary + (state.subject ? '<a class="tg-back-link" href="#' + pathFor({ view: 'catalog', mode: 'chapter', exam: state.exam, year: state.year, questionType: state.questionType }) + '" data-subject-back>' + icon('arrowLeft', 13) + ' All ' + escapeHTML(exam.name) + ' sections</a>' : '') +
+      '<div class="tg-result-count">' + shown + ' chapter links</div><div class="tg-section-list">' + subjects.map((entry: any) =>
+      '<details class="tg-subject-section" open><summary class="tg-subject-heading"><span class="tg-subject-icon">' + escapeHTML(entry.subject.name.slice(0, 1)) + '</span><span class="tg-subject-heading-copy"><strong>' + escapeHTML(entry.subject.name) +
+      '</strong><small>' + Number(entry.subject.questionCount || 0).toLocaleString() + ' questions · ' + entry.units.reduce((sum: number, unit: any) => sum + unit.chapters.length, 0) + ' chapters</small></span><span class="tg-section-chevron">' + icon('chevronDown', 17) + '</span></summary><div class="tg-subject-body">' +
+      entry.units.map((unit: any) => '<div class="tg-unit-group"><h3>' + escapeHTML(unit.name) + '<span>' + unit.chapters.length + '</span></h3><div class="tg-chapter-links">' +
+      unit.chapters.map((chapter: any) => chapterCardHTML(chapter, entry.subject)).join('') + '</div></div>').join('') + '</div></details>').join('') + '</div>';
+  }
+  function paperCardHTML(paper: any): string {
+    const subjects = Object.keys(paper.subjectCounts || {}).filter(key => Number(paper.subjectCounts[key]) > 0);
+    return '<a class="tg-paper-link" href="#' + pathFor({ mode: 'paper', exam: state.exam, year: paper.year, paperId: paper.paperId, type: state.type }) +
+      '" data-paper-choice="' + escapeHTML(paper.paperId) + '"><span class="tg-paper-icon">' + icon('calendar', 20) + '</span><span class="tg-paper-copy"><strong>' + escapeHTML(paper.title) +
+      '</strong><small>' + escapeHTML(paper.date || formatPaperDate(paper)) + (paper.shift ? ' · ' + escapeHTML(paper.shift) : '') + '</small><span class="tg-paper-tags"><span>' +
+      escapeHTML(prettySlug(paper.type)) + '</span><span>' + Number(paper.questionCount || 0) + ' questions</span>' + subjects.map(subject => '<span>' + escapeHTML(subject) + ' ' +
+      Number(paper.subjectCounts[subject]) + '</span>').join('') + '</span></span><span class="tg-paper-practice">Practice ' + icon('arrowRight', 14) + '</span></a>';
+  }
+  function renderPaperCatalog(exam: any): string {
     const papers = (exam.papers || []).filter((paper: any) => {
       if (state.year && String(paper.year) !== String(state.year)) return false;
       if (state.type && paper.type !== state.type) return false;
       if (state.subject && paper.subjectCounts && !Object.prototype.hasOwnProperty.call(paper.subjectCounts, state.subject)) return false;
       return true;
-    }).sort((a: any, b: any) => ((Number(b.dateTs) || -Infinity) - (Number(a.dateTs) || -Infinity)) ||
-      (Number(b.shiftRank) - Number(a.shiftRank)) || (Number(b.year) - Number(a.year)) ||
-      (String(a.paperId) === String(b.paperId) ? 0 : String(a.paperId) < String(b.paperId) ? 1 : -1));
-    html('tg-studio-catalog', papers.length ? '<div class="tg-paper-list">' + papers.map((paper: any) =>
-      '<button type="button" class="tg-paper-card" data-paper-choice="' + escapeHTML(paper.paperId) + '"><span class="tg-paper-date"><strong>' + escapeHTML(formatPaperDate(paper)) +
-      '</strong><small>' + escapeHTML(paper.shift || 'Standard') + ' · ' + escapeHTML(paper.type || 'other') + '</small></span><span class="tg-paper-copy"><strong>' + escapeHTML(paper.title) +
-      '</strong><small>' + escapeHTML(paper.date || '') + '</small></span><span class="tg-paper-count">' + Number(paper.questionCount || 0) + '<small>questions</small></span></button>').join('') + '</div>' :
-      emptyState('search', 'No papers match', 'Clear a year, type, or subject filter and try again.'));
+    }).slice().sort((a: any, b: any) => ((Number(b.dateTs) || -Infinity) - (Number(a.dateTs) || -Infinity)) ||
+      (Number(b.shiftRank) - Number(a.shiftRank)) || (Number(b.year) - Number(a.year)) || String(a.paperId).localeCompare(String(b.paperId)));
+    const years = new Map<string, any[]>();
+    papers.forEach((paper: any) => { const key = String(paper.year || 'Other'); if (!years.has(key)) years.set(key, []); years.get(key).push(paper); });
+    return '<div class="tg-catalog-tools"><span class="tg-result-count">' + papers.length + ' papers · newest first</span></div>' +
+      (papers.length ? Array.from(years.entries()).map(([year, items]) => '<section class="tg-year-section"><div class="tg-year-heading"><h3>' + escapeHTML(year) + '</h3><span>' +
+        items.length + ' papers · ' + items.reduce((sum, paper) => sum + Number(paper.questionCount || 0), 0).toLocaleString() + ' questions</span></div><div class="tg-paper-links">' +
+        items.map(paperCardHTML).join('') + '</div></section>').join('') : emptyState('search', 'No papers found', 'Try another year, subject, or paper type.'));
+  }
+  function renderCatalog() {
+    const exam = currentExam(), chapterMode = state.mode === 'chapter';
+    html('tg-studio-catalog-title', chapterMode ? 'Browse chapters' : 'Browse papers');
+    html('tg-studio-catalog-subtitle', chapterMode ? 'Sections with chapters inline' : 'Year groups with date, shift, type and subject counts');
+    if (!exam) {
+      html('tg-studio-catalog', state.catalogError ? emptyState('info', 'Catalog unavailable', friendlyError(state.catalogError)) : '<div class="tg-catalog-loading"><span class="tg-spinner"></span><p>Loading the question catalog…</p></div>');
+      return;
+    }
+    html('tg-studio-catalog', chapterMode ? renderChapterCatalog(exam) : renderPaperCatalog(exam));
   }
   function makeSelection(page = state.page): any {
     return { mode: state.mode, exam: state.exam, subject: state.subject, chapter: state.chapter,
@@ -223,59 +437,82 @@
   }
   function selectionLabel(selection: any): string {
     if (!selection) return '';
-    if (selection.mode === 'chapter') return selection.exam + ' · ' + selection.subject + ' · ' + prettySlug(selection.chapter);
-    const exam = examView();
+    const exam = state.catalog.find((item: any) => item.name === selection.exam);
+    if (selection.mode === 'chapter') {
+      const chapter = exam && findChapter(exam, selection.subject, selection.chapter);
+      return selection.exam + ' · ' + selection.subject + ' · ' + (chapter ? chapter.name : prettySlug(selection.chapter));
+    }
     const paper = exam && (exam.papers || []).find((item: any) => item.paperId === selection.paperId);
     return selection.exam + ' · ' + (paper ? paper.title : selection.paperId);
   }
-  function renderSelection() {
-    if (!state.selection) {
-      html('tg-studio-selection', '<span>👆 ' + (state.mode === 'chapter' ? 'Choose a chapter to start your set.' : 'Choose a paper to start your set.') + '</span>');
-      return;
-    }
-    html('tg-studio-selection', '<div><small>CURRENT SELECTION</small><strong>' + escapeHTML(selectionLabel(state.selection)) + '</strong></div>' +
-      '<div class="tg-answer-actions"><button class="btn btn--soft btn--sm" type="button" data-selection-action="restart">↻ Restart set</button>' +
-      '<button class="btn btn--ghost btn--sm" type="button" data-selection-action="change">Change</button></div>');
+  function renderHeader() {
+    const exam = currentExam();
+    const content: any = {
+      exams: ['YOUR TELEGRAM STUDY SPACE', 'Choose your exam', 'Previous-year practice, one question at a time.'],
+      catalog: ['EXAM CATALOG', exam ? exam.name : 'Exam catalog', 'Sections and chapters stay together—no extra subject step.'],
+      practice: ['FOCUSED PRACTICE', 'Practice', 'One question at a time. Move at your own pace.'],
+      saved: ['YOUR STUDY SPACE', 'Saved progress', 'Resume the exact question where you stopped.'],
+      profile: ['YOUR STUDY SPACE', 'Profile & settings', 'Progress, appearance, and playback preferences.']
+    }[state.view] || ['YOUR TELEGRAM STUDY SPACE', 'Choose your exam', 'Previous-year practice, one question at a time.'];
+    html('tg-studio-heading-eyebrow', escapeHTML(content[0]));
+    html('tg-studio-title', escapeHTML(content[1]));
+    html('tg-studio-subtitle', escapeHTML(content[2]));
   }
-  function renderCatalogAll() { renderMode(); renderExams(); renderFilters(); renderCatalog(); renderSelection(); }
-
+  function syncView() {
+    const screens: any = { exams: 'tg-studio-exams-view', catalog: 'tg-studio-catalog-view', practice: 'tg-studio-practice', saved: 'tg-studio-saved', profile: 'tg-studio-profile' };
+    Object.keys(screens).forEach(name => show(screens[name], state.view === name));
+    // Practice has its own Back control and the header profile chip remains
+    // available; remove the duplicate mobile bar so it never covers answers.
+    show('tg-studio-nav', state.view !== 'practice');
+    document.querySelectorAll('[data-studio-view]').forEach((button: any) => {
+      const section = ['catalog', 'practice'].includes(state.view) ? 'exams' : state.view;
+      const active = button.dataset.studioView === section;
+      button.classList.toggle('is-active', active); button.setAttribute('aria-current', active ? 'page' : 'false');
+    });
+  }
+  function renderCatalogAll() {
+    renderHeader(); renderMode(); renderExams(); renderFilters(); renderCatalog();
+    if (state.selection) renderQuestionHeader();
+    syncView();
+  }
   async function loadCatalog(force = false) {
     if (!force) {
       const cached = store.loadCatalog();
-      if (cached) { state.catalog = cached.exams; state.catalogStorage = cached.storage; renderCatalogAll(); return; }
+      if (cached && cached.exams) {
+        state.catalog = cached.exams; state.catalogStorage = cached.storage || 'legacy';
+        if (!examView() && state.catalog.length) state.exam = state.catalog[0].name;
+        applyRoute(); renderCatalogAll(); return;
+      }
     }
     try {
       const response = await callEndpoint('getCatalog', {});
       store.recordRead(response.readRoundTrips == null ? 1 : response.readRoundTrips, 0);
-      state.catalog = response.exams || []; state.catalogStorage = response.storage || 'legacy';
+      state.catalog = response.exams || []; state.catalogStorage = response.storage || 'legacy'; state.catalogError = '';
       store.saveCatalog(state.catalog, state.catalogStorage);
       if (!examView() && state.catalog.length) state.exam = state.catalog[0].name;
-      renderCatalogAll(); renderMetrics();
+      applyRoute(); renderCatalogAll(); renderMetrics();
     } catch (error) {
-      html('tg-studio-catalog', emptyState('info', 'Catalog unavailable', escapeHTML(friendlyError(error))));
+      state.catalogError = error; renderCatalogAll();
     }
   }
 
   /* ---------- Saved sessions: local first, Serverless on cache miss ---------- */
-  function sessionTitle(session: any): string {
-    if (session.mode === 'chapter') return session.exam + ' · ' + (session.subject || '') + ' · ' + prettySlug(session.chapter);
-    const exam = state.catalog.find((item: any) => item.name === session.exam);
-    const paper = exam && (exam.papers || []).find((item: any) => item.paperId === session.paperId);
-    return session.exam + ' · ' + (paper ? paper.title : session.paperId);
-  }
+  function sessionTitle(session: any): string { return selectionLabel(session); }
   function renderSessions() {
     html('tg-studio-sessions', state.sessions.length ? '<div class="tg-session-list">' + state.sessions.map((session: any) =>
-      '<article class="tg-session-card"><span class="tg-session-icon">' + (session.mode === 'chapter' ? '🧭' : '📄') + '</span><div><strong>' + escapeHTML(sessionTitle(session)) +
-      '</strong><small>Set ' + Number(session.page || 1) + ' · ' + Number(session.limit || 10) + ' questions · saved ' + escapeHTML(formatTime(session.updatedAt)) +
+      '<article class="tg-session-card"><span class="tg-session-icon">' + icon(session.mode === 'chapter' ? 'book' : 'calendar', 20) + '</span><div><strong>' + escapeHTML(sessionTitle(session)) +
+      '</strong><small>Saved ' + escapeHTML(formatTime(session.updatedAt)) + ' · resume this exact question' +
       (session.year ? ' · ' + escapeHTML(session.year) : '') + (session.type ? ' · ' + escapeHTML(session.type) : '') + '</small></div>' +
-      '<button class="btn btn--primary btn--sm" type="button" data-resume-session="' + escapeHTML(session.sessionId) + '">Resume →</button></article>').join('') + '</div>' :
-      emptyState('bookmarks', 'No saved sets yet', 'Choose a chapter or paper. Your position is cached on this device and saved to Telegram Serverless for cache-miss recovery.'));
+      '<button class="btn btn--primary btn--sm" type="button" data-resume-session="' + escapeHTML(session.sessionId) + '">Resume ' + icon('arrowRight', 14) + '</button></article>').join('') + '</div>' :
+      emptyState('bookmark', 'No saved sets yet', 'Choose a chapter or paper. Your position is cached on this device and saved to Telegram Serverless for cache-miss recovery.'));
   }
   function persistSession(immediate = false) {
     if (!state.selection || !state.sessionId) return;
     const selection = makeSelection(state.page);
     state.selection = selection;
-    const session = Object.assign({}, selection, { sessionId: state.sessionId, position: (selection.page - 1) * selection.limit, updatedAt: Date.now() });
+    const index = Math.max(0, Math.min(selection.limit - 1, Number(state.index) || 0));
+    const session = Object.assign({}, selection, { sessionId: state.sessionId, index,
+      position: (selection.page - 1) * selection.limit + index, updatedAt: Date.now() });
     const saveSequence = ++sessionSaveSequence;
     state.sessions = store.upsertSession(session);
     renderSessions();
@@ -307,8 +544,14 @@
     state.year = session.year || ''; state.type = session.type || ''; state.questionType = session.questionType || '';
     state.limit = store.saveSettings(Object.assign({}, state.settings, { pageSize: session.limit })).pageSize;
     state.settings = store.loadSettings(); state.sessionId = session.sessionId;
-    setView('practice'); renderCatalogAll(); applyTheme();
-    startSelection(Number(session.page) || 1);
+    state.index = Math.max(0, Math.min(state.limit - 1, Number(session.index) || (Number(session.position) % state.limit) || 0));
+    const hash = '#' + pathFor(session); state.routeKey = hash;
+    try {
+      if (window.history && typeof window.history.replaceState === 'function') window.history.replaceState(null, '', hash);
+      else window.location.hash = hash;
+    } catch (e) { window.location.hash = hash; }
+    state.view = 'practice'; renderCatalogAll(); applyTheme();
+    startSelection(Number(session.page) || 1, state.index);
   }
 
   /* ---------- Question normalization/rendering ---------- */
@@ -386,10 +629,11 @@
       '<span>' + escapeHTML(label) + '</span>' + (hasScore ? '<small>Score ' + scoreLabel + '</small>' : '') +
       (Number(attempt.xpAwarded || 0) > 0 ? '<small>+' + Number(attempt.xpAwarded) + ' XP</small>' : '') + '</div>';
   }
-  function cardHTML(q: any, index: number): string {
+  function currentQuestion(): any { return state.questions[state.index] || null; }
+  function cardHTML(q: any): string {
     const attempted = !!q.attempt;
     const yourLabels = q.selected.length ? q.selected : q.integerValue ? [q.integerValue] : [];
-    return '<article class="q-card" data-uid="' + escapeHTML(q.uid) + '">' + questionHeadHTML(q, { yearBadge: true, index, total: state.questions.length }) +
+    return '<article class="q-card" data-uid="' + escapeHTML(q.uid) + '">' + questionHeadHTML(q, { yearBadge: true }) +
       '<div class="tg-question-context">' + escapeHTML(q.paperDate || '') + (q.shift ? ' · ' + escapeHTML(q.shift) : '') + '</div>' +
       '<div class="tg-answer-area">' + answerAreaHTML(q) + '</div>' + resultHTML(q) +
       (q.selfPrompt && !attempted ? '<div class="tg-answer-actions tg-self-verdict"><span class="small muted">Were you right?</span><button class="btn btn--success btn--sm" data-action="self-yes" type="button">I got it right</button><button class="btn btn--danger btn--sm" data-action="self-no" type="button">I got it wrong</button></div>' : '') +
@@ -399,12 +643,13 @@
   }
   function refreshCard(q: any) {
     if (current.get(q.uid) !== q) return; // a completed old request must not paint a newer set
-    const card = findCard(q.uid); if (card) card.outerHTML = cardHTML(q, state.questions.indexOf(q));
+    if (currentQuestion() === q) renderList();
   }
   function renderList() {
-    const list = node('tg-studio-list');
-    if (!state.questions.length) { list.innerHTML = emptyState('search', 'No questions match', 'Change the year/type filters or choose another chapter/paper.'); return; }
-    list.innerHTML = state.questions.map(cardHTML).join('');
+    const list = node('tg-studio-list'), q = currentQuestion();
+    if (!q) { list.innerHTML = state.loading ? '<div class="tg-loading-card"><span class="tg-spinner"></span><p>Loading questions…</p></div>' : emptyState('search', 'No questions match', 'Change the filters or choose another chapter/paper.'); return; }
+    // Deliberately render one card, without the shared renderer's Q-number option.
+    list.innerHTML = cardHTML(q);
   }
   function applySavedAttempt(q: any, attempt: any) {
     q.attempt = attempt;
@@ -422,98 +667,139 @@
     }
   }
   async function restoreAttempts(sequence: number) {
-    const uids = state.questions.map(q => q.uid);
-    const cached = store.loadAttempts(uids);
-    let changed = false;
-    state.questions.forEach(q => { const attempt = cached.get(q.uid); if (attempt && !q.attempt) { applySavedAttempt(q, attempt); changed = true; } });
-    if (changed) renderList();
-    const missing = uids.filter(uid => !cached.has(uid));
-    if (!missing.length) return;
+    const q = currentQuestion();
+    if (!q || q.attempt || q.attemptRestored || q.attemptsLoading) return;
+    const cached = store.loadAttempts([q.uid]), saved = cached.get(q.uid);
+    if (saved) {
+      applySavedAttempt(q, saved); q.attemptRestored = true;
+      if (currentQuestion() === q) renderList();
+      return;
+    }
+    q.attemptsLoading = true;
     try {
-      const response = await callEndpoint('getAttempts', { questionUids: missing });
+      // Restore only the visible question. Other cached-set questions restore
+      // lazily when visited instead of causing a batch of account reads.
+      const response = await callEndpoint('getAttempts', { questionUids: [q.uid] });
       if (sequence !== feedSequence) return;
       (response.attempts || []).forEach((attempt: any) => {
         store.saveAttempt(attempt);
-        const q = current.get(attempt.questionUid);
-        if (q && !q.attempt) { applySavedAttempt(q, attempt); changed = true; }
+        const targetQuestion = current.get(attempt.questionUid);
+        if (targetQuestion && !targetQuestion.attempt) {
+          applySavedAttempt(targetQuestion, attempt); targetQuestion.attemptRestored = true;
+        }
       });
-      if (changed) renderList();
-    } catch (error) { /* Safe diagnostics are visible; question browsing continues. */ }
+      q.attemptRestored = true;
+      if (currentQuestion() === q) renderList();
+    } catch (error) {
+      if (sequence === feedSequence) q.attemptRestored = true; // browsing continues; a fresh set can retry
+    } finally {
+      q.attemptsLoading = false;
+      if (sequence === feedSequence) renderPager();
+    }
   }
   function renderQuestionHeader() {
     const selection = state.selection;
-    html('tg-studio-question-header', '<div class="tg-question-set-heading"><div><p class="tg-eyebrow">' + (selection.mode === 'chapter' ? '🧭 CHAPTER SET' : '📄 PAPER SET') + '</p><h2>' + escapeHTML(selectionLabel(selection)) + '</h2><p>' +
-      escapeHTML([selection.year, selection.type, selection.questionType].filter(Boolean).join(' · ') || 'All years and types') + '</p></div><button class="btn btn--ghost btn--sm" type="button" data-page-action="change">Change selection</button></div>');
+    if (!selection) { html('tg-studio-question-header', ''); return; }
+    html('tg-studio-question-header', '<div class="tg-question-set-heading"><div><p class="tg-eyebrow">' + (selection.mode === 'chapter' ? 'CHAPTER PRACTICE' : 'PAPER PRACTICE') + '</p><h2>' + escapeHTML(selectionLabel(selection)) + '</h2><p>' +
+      escapeHTML([selection.year, selection.type, selection.questionType].filter(Boolean).join(' · ') || 'All years and types') + '</p></div><button class="btn btn--ghost btn--sm" type="button" data-page-action="change">' + icon('arrowLeft', 14) + ' Back to ' + (selection.mode === 'chapter' ? 'chapters' : 'papers') + '</button></div>');
   }
-  function renderStatus(fromCache: boolean, roundTrips: number) {
-    const start = state.questions.length ? (state.page - 1) * state.limit + 1 : 0;
-    const end = start ? start + state.questions.length - 1 : 0;
-    html('tg-studio-status', '<span class="results-count">Showing <b>' + start + '–' + end + '</b> · ' + state.limit + ' per set · ' +
-      (fromCache ? '⚡ Local cache · 0 new Turso reads' : '↻ ' + roundTrips + ' Turso ' + (roundTrips === 1 ? 'read' : 'reads') + ' · ' + state.catalogStorage) + '</span>');
+  function renderStatus() {
+    const q = currentQuestion();
+    if (!q) { html('tg-studio-status', ''); return; }
+    html('tg-studio-status', '<span>' + (state.lastRead.fromCache ? 'Cached set · no new question request' : 'Question set ready · progress saves after grading') + '</span>');
   }
   function renderPager() {
-    const answered = state.questions.filter(q => !q.attempt && !q.submitting && q.grading.mode === 'server' && responseFor(q) && (q.selected.length || q.integerValue.trim())).length;
-    html('tg-studio-pager', '<div class="tg-set-pager"><button class="btn btn--soft" type="button" data-page-action="prev"' + (state.page <= 1 ? ' disabled' : '') + '>← Previous set</button>' +
-      '<span>Set <strong>' + state.page + '</strong><small>' + state.limit + ' questions per set</small></span>' +
-      '<button class="btn btn--primary" type="button" data-page-action="next"' + (!state.hasMore ? ' disabled' : '') + '>Next set →</button></div>' +
-      (answered ? '<button class="btn btn--success tg-batch-submit" type="button" data-page-action="batch">✓ Check ' + answered + ' answered in one batch</button>' : '') +
-      '<p class="page-info center">Default 10 · choose 1–10 in Profile settings · progress saves after verified grading</p>');
+    if (state.loadError && !state.loading) {
+      html('tg-studio-pager', '<button class="btn btn--primary tg-retry-load" type="button" data-page-action="retry">' + icon('refresh', 15) + ' Try loading again</button>');
+      return;
+    }
+    const first = state.page <= 1 && state.index <= 0;
+    const last = !state.hasMore && state.index >= state.questions.length - 1;
+    html('tg-studio-pager', '<div class="tg-question-pager"><button class="btn btn--soft" type="button" data-page-action="prev"' + (first || state.loading ? ' disabled' : '') + '>' + icon('arrowLeft', 15) + ' Previous question</button>' +
+      '<button class="btn btn--primary" type="button" data-page-action="next"' + (last || state.loading ? ' disabled' : '') + '>Next question ' + icon('arrowRight', 15) + '</button></div>' +
+      '<p class="page-info center">One question at a time · movement inside this loaded set uses its local cache</p>');
   }
-  async function applyFeed(response: any, fromCache: boolean, sequence: number) {
+  async function applyFeed(response: any, fromCache: boolean, sequence: number, targetIndex: any = 0) {
     if (window.MX && MX.Math && MX.Math.ready) await MX.Math.ready;
     if (sequence !== feedSequence) return;
     state.page = Number(response.page) || state.page;
+    state.loadError = '';
     state.hasMore = !!response.hasMore;
     state.lastRead = { fromCache, roundTrips: fromCache ? 0 : Number(response.readRoundTrips) || 0 };
     state.questions = (response.questions || []).map(normalizeRow);
     current.clear(); state.questions.forEach(q => current.set(q.uid, q));
-    renderQuestionHeader(); renderStatus(fromCache, state.lastRead.roundTrips); renderList(); renderPager(); renderMetrics();
+    const last = Math.max(0, state.questions.length - 1);
+    state.index = targetIndex === 'last' ? last : Math.max(0, Math.min(last, Number(targetIndex) || 0));
+    renderQuestionHeader(); renderStatus(); renderList(); renderPager(); renderMetrics();
+    persistSession();
     await restoreAttempts(sequence);
     if (sequence === feedSequence) renderPager();
   }
-  async function loadPage(force = false) {
+  async function loadPage(force = false, targetIndex: any = 0) {
     if (!state.selection) return;
     // A new selection/page supersedes older work. The sequence check, rather
     // than a loading lock, prevents stale responses from winning the race.
     const sequence = ++feedSequence;
-    state.loading = true;
+    state.loading = true; state.loadError = '';
     const selection = makeSelection(state.page); state.selection = selection;
     show('tg-studio-question-area', true);
     if (!force) {
       const cached = store.loadSet(selection);
       if (cached) {
-        try { await applyFeed(cached, true, sequence); } finally { if (sequence === feedSequence) state.loading = false; }
+        try { await applyFeed(cached, true, sequence, targetIndex); } finally { if (sequence === feedSequence) { state.loading = false; renderPager(); } }
         return;
       }
     }
-    html('tg-studio-list', '<div class="tg-loading-card"><span class="tg-spinner"></span><p>Loading ' + state.limit + ' questions…</p></div>');
+    html('tg-studio-list', '<div class="tg-loading-card"><span class="tg-spinner"></span><p>Loading questions…</p></div>');
+    renderPager();
     try {
       const response = await callEndpoint('getQuestionSet', selection);
       if (sequence !== feedSequence) return;
       store.recordRead(response.readRoundTrips, response.returnedQuestions);
       store.saveSet(selection, response);
-      await applyFeed(response, false, sequence);
+      await applyFeed(response, false, sequence, targetIndex);
     } catch (error) {
-      if (sequence === feedSequence) html('tg-studio-list', emptyState('info', 'Could not load this set', escapeHTML(friendlyError(error))));
-    } finally { if (sequence === feedSequence) state.loading = false; }
+      if (sequence === feedSequence) {
+        state.loadError = friendlyError(error);
+        html('tg-studio-list', emptyState('info', 'Could not load these questions', escapeHTML(state.loadError)));
+      }
+    } finally { if (sequence === feedSequence) { state.loading = false; renderPager(); } }
   }
-  function startSelection(page = 1) {
+  function startSelection(page = 1, index = 0) {
     if (state.mode === 'chapter' && (!state.subject || !state.chapter)) return;
     if (state.mode === 'paper' && !state.paperId) return;
     state.page = Math.max(1, Number(page) || 1);
+    state.index = Math.max(0, Math.min(state.limit - 1, Number(index) || 0));
     state.selection = makeSelection(state.page);
     if (!state.sessionId) state.sessionId = store.randomId();
+    state.view = 'practice';
     show('tg-studio-question-area', true);
-    renderSelection(); persistSession();
-    loadPage();
+    renderHeader(); renderQuestionHeader(); syncView(); persistSession();
+    loadPage(false, state.index);
     try { node('tg-studio-question-header').scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { /* optional */ }
   }
-  function goPage(page: number) {
-    if (page < 1 || (page > state.page && !state.hasMore)) return;
-    state.page = page; state.selection = makeSelection(page);
-    persistSession(); loadPage();
+  function showCurrentQuestion() {
+    renderStatus(); renderList(); renderPager(); persistSession();
+    restoreAttempts(feedSequence);
+    try { node('tg-studio-question-header').scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { /* optional */ }
   }
-
+  function goQuestion(direction: number) {
+    if (state.loading || !state.selection || !state.questions.length) return;
+    const last = state.questions.length - 1;
+    if (direction > 0 && state.index < last) { state.index++; showCurrentQuestion(); return; }
+    if (direction < 0 && state.index > 0) { state.index--; showCurrentQuestion(); return; }
+    if (direction > 0 && !state.hasMore) return;
+    if (direction < 0 && state.page <= 1) return;
+    // Only crossing a set boundary can require I/O. The response remains a
+    // ten-question (or user-selected) cache unit; one-question taps do not
+    // repeatedly execute the expensive legacy chapter query with limit=1.
+    state.page += direction > 0 ? 1 : -1;
+    state.index = direction > 0 ? 0 : state.limit - 1;
+    state.selection = makeSelection(state.page);
+    state.questions = []; current.clear();
+    html('tg-studio-list', '<div class="tg-loading-card"><span class="tg-spinner"></span><p>Loading questions…</p></div>');
+    loadPage(false, direction > 0 ? 0 : 'last');
+  }
   /* ---------- Verified single/batch grading ---------- */
   function answerFor(q: any, selfCorrect?: boolean): any {
     if (typeof selfCorrect === 'boolean') return { type: 'self', selfCorrect, response: responseFor(q) };
@@ -577,7 +863,7 @@
   function initials(name: string): string { return String(name || 'T').trim().split(/\s+/).filter(Boolean).slice(0, 2).map(part => part.charAt(0)).join('').toUpperCase() || 'T'; }
   function recentLabel(attempt: any): string {
     const q = current.get(attempt.questionUid || '');
-    if (q) return q.paperTitle + (q.number ? ' · Q' + q.number : '');
+    if (q) return q.paperTitle + (q.chapterDisplay ? ' · ' + q.chapterDisplay : '');
     const parts = String(attempt.questionUid || '').split('/').filter(Boolean);
     return parts.length > 1 ? parts[parts.length - 2] + ' · ' + parts[parts.length - 1] : 'Saved practice question';
   }
@@ -589,7 +875,7 @@
     const p = state.profile, pr = state.progress;
     const recent = (state.recent || []).map((attempt: any) => '<div class="tg-recent-item"><span class="tg-recent-icon ' + (attempt.correct ? 'tg-recent-icon--ok' : 'tg-recent-icon--bad') + '">' + icon(attempt.correct ? 'check' : 'x', 15) + '</span><div class="tg-recent-copy"><strong>' + escapeHTML(recentLabel(attempt)) + '</strong><small>' + escapeHTML((attempt.correct ? 'Correct' : 'Reviewed') + ' · ' + (attempt.mode || 'practice')) + '</small></div>' + (Number(attempt.xpAwarded || 0) ? '<span class="tg-recent-xp">+' + Number(attempt.xpAwarded) + ' XP</span>' : '') + '</div>').join('');
     html('tg-studio-profile-content', '<section class="tg-profile-hero"><div class="tg-profile-identity"><div class="tg-avatar">' + escapeHTML(initials(p.displayName)) + '</div><div class="tg-profile-name"><h2>' + escapeHTML(p.displayName) + '</h2><p>' + escapeHTML(p.username ? '@' + p.username : 'Telegram learner') + '</p></div></div>' +
-      '<div class="tg-profile-badges"><span class="tg-profile-badge">Level ' + Number(pr.level) + '</span><span class="tg-profile-badge">' + Number(pr.xp).toLocaleString() + ' XP</span><span class="tg-profile-badge">' + (state.profileFromCache ? '⚡ Cached profile' : '✓ Server verified') + '</span></div>' +
+      '<div class="tg-profile-badges"><span class="tg-profile-badge">Level ' + Number(pr.level) + '</span><span class="tg-profile-badge">' + Number(pr.xp).toLocaleString() + ' XP</span><span class="tg-profile-badge">' + (state.profileFromCache ? 'Cached profile' : 'Server verified') + '</span></div>' +
       '<div class="tg-profile-meta"><span>Account <strong>#' + Number(p.accountId) + '</strong></span><span>Joined <strong>' + escapeHTML(formatProfileDate(p.createdAt)) + '</strong></span></div></section>' +
       '<div class="tg-stat-grid"><div class="tg-stat"><strong class="tg-stat-value">' + Number(pr.attempts) + '</strong><span class="tg-stat-label">Attempts</span></div><div class="tg-stat"><strong class="tg-stat-value">' + Number(pr.accuracy) + '%</strong><span class="tg-stat-label">Accuracy</span></div><div class="tg-stat"><strong class="tg-stat-value">' + Number(pr.correct) + '</strong><span class="tg-stat-label">Correct</span></div><div class="tg-stat"><strong class="tg-stat-value">' + Number(pr.currentStreak) + 'd</strong><span class="tg-stat-label">Streak</span></div></div>' +
       '<section class="tg-progress-card"><div class="tg-progress-card-head"><div><h3>Level ' + Number(pr.level) + ' · ' + Number(pr.xp) + ' XP</h3><p>Correct machine-graded answers earn ' + Number(pr.xpPerCorrectAnswer || 10) + ' XP. Self-assessed answers earn 0 XP.</p></div><span class="tg-progress-number">' + Number(pr.levelProgress) + '%</span></div><div class="tg-progress-track"><i style="width:' + Number(pr.levelProgress) + '%"></i></div><div class="tg-progress-foot"><span>' + Number(pr.xpIntoLevel) + ' XP this level</span><span>' + Number(pr.xpForNextLevel) + ' XP to next level</span></div></section>' +
@@ -606,14 +892,12 @@
 
   /* ---------- Navigation, events, and boot ---------- */
   function setView(view: string) {
-    state.view = ['practice', 'saved', 'profile'].includes(view) ? view : 'practice';
-    ['practice', 'saved', 'profile'].forEach(name => show('tg-studio-' + name, state.view === name));
-    document.querySelectorAll('[data-studio-view]').forEach((button: any) => {
-      const active = button.dataset.studioView === state.view;
-      button.classList.toggle('is-active', active); button.setAttribute('aria-current', active ? 'page' : 'false');
-    });
-    if (state.view === 'saved') renderSessions();
-    if (state.view === 'profile') { renderProfile(); renderSettings(); }
+    if (view === 'exams') { navigate({ view: 'exams' }); return; }
+    if (!['saved', 'profile'].includes(view)) return;
+    state.view = view;
+    renderHeader(); syncView();
+    if (view === 'saved') renderSessions();
+    if (view === 'profile') { renderProfile(); renderSettings(); }
     try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { window.scrollTo(0, 0); }
   }
   function takeover() {
@@ -621,44 +905,74 @@
     show('tg-bottom-nav', false); show('tg-studio-nav', true); show('tg-lock', false);
   }
   function lockView() {
-    show('tg-app', false); show('tg-studio-nav', false); show('tg-bottom-nav', false); show('tg-lock', true);
+    show('tg-app', false); show('tg-studio-nav', false); show('tg-bottom-nav', false); show('tg-lock', true); show('tg-studio-intro', false);
     html('tg-lock', '<h3>' + icon('info', 20) + ' Telegram only</h3><p>Open Tilexam from the bot with <b>/practice</b> or <b>/resume</b>. Every endpoint uses Telegram-signed initData.</p><p>Your cached progress is used first; Telegram Serverless restores it if the cache is deleted.</p>');
   }
   function wire() {
-    if (wired) return; wired = true;
+    if (wired) return; wired = true; wireIntro();
     document.querySelectorAll('[data-studio-view]').forEach((button: any) => button.addEventListener('click', () => setView(button.dataset.studioView)));
     node('tg-user-chip').addEventListener('click', () => setView('profile'));
     node('tg-studio-theme').addEventListener('click', () => {
       const dark = document.documentElement.getAttribute('data-theme') === 'dark';
       state.settings = store.saveSettings({ theme: dark ? 'light' : 'dark', pageSize: state.limit }); state.limit = state.settings.pageSize; applyTheme();
     });
-    node('tg-studio-refresh').addEventListener('click', () => { loadCatalog(true); loadProfile(true); loadSessions(true); if (state.selection) loadPage(true); });
+    node('tg-studio-refresh').addEventListener('click', () => { loadCatalog(true); loadProfile(true); loadSessions(true); if (state.selection) loadPage(true, state.index); });
+    node('tg-studio-catalog-view').addEventListener('click', (event: any) => {
+      const button = target(event) && target(event).closest('[data-catalog-action="exams"]'); if (!button) return;
+      navigate({ view: 'exams' });
+    });
     node('tg-studio-mode').addEventListener('click', (event: any) => {
       const button = target(event) && target(event).closest('[data-studio-mode]'); if (!button) return;
-      state.mode = button.dataset.studioMode; state.subject = ''; state.chapter = ''; state.paperId = ''; clearAttempt(); renderCatalogAll();
+      if (event.preventDefault) event.preventDefault();
+      navigate({ view: 'catalog', mode: button.dataset.studioMode, subject: '', chapter: '', paperId: '' });
     });
     node('tg-studio-exams').addEventListener('click', (event: any) => {
       const button = target(event) && target(event).closest('[data-studio-exam]'); if (!button) return;
-      state.exam = button.dataset.studioExam; state.subject = ''; state.chapter = ''; state.paperId = ''; state.year = ''; state.type = ''; state.questionType = '';
-      clearAttempt(); renderCatalogAll();
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      if (event.preventDefault) event.preventDefault();
+      navigate({ view: 'catalog', exam: button.dataset.studioExam, mode: button.dataset.studioMode || 'chapter', subject: '', chapter: '', paperId: '', year: '', type: '', questionType: '' });
     });
     node('tg-studio-filters').addEventListener('change', (event: any) => {
       const filter = event.target && event.target.dataset ? event.target.dataset.studioFilter : '';
-      if (!filter) return;
-      state[filter] = event.target.value; state.chapter = ''; state.paperId = ''; clearAttempt(); renderCatalogAll();
+      if (!['year', 'type', 'questionType'].includes(filter)) return;
+      const selection: any = { view: 'catalog', subject: '', chapter: '', paperId: '' }; selection[filter] = event.target.value;
+      navigate(selection);
+    });
+    node('tg-studio-filters').addEventListener('click', (event: any) => {
+      const button = target(event) && target(event).closest('[data-studio-action="clear-filters"]'); if (!button) return;
+      navigate({ view: 'catalog', subject: '', chapter: '', paperId: '', year: '', type: '', questionType: '' });
     });
     node('tg-studio-catalog').addEventListener('click', (event: any) => {
       const element = target(event); if (!element) return;
-      const subject = element.closest('[data-subject-choice]'), chapter = element.closest('[data-chapter-choice]'), paper = element.closest('[data-paper-choice]');
-      if (element.closest('[data-subject-back]')) { state.subject = ''; state.chapter = ''; clearAttempt(); renderCatalogAll(); return; }
-      if (subject) { state.subject = subject.dataset.subjectChoice; state.chapter = ''; clearAttempt(); renderCatalogAll(); return; }
-      if (chapter) { clearAttempt(); state.chapter = chapter.dataset.chapterChoice; state.paperId = ''; startSelection(1); return; }
-      if (paper) { clearAttempt(); state.paperId = paper.dataset.paperChoice; state.chapter = ''; startSelection(1); }
+      const chapter = element.closest('[data-chapter-choice]'), paper = element.closest('[data-paper-choice]');
+      if (!chapter && !paper && !element.closest('[data-subject-back]')) return;
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      if (event.preventDefault) event.preventDefault();
+      if (element.closest('[data-subject-back]')) { navigate({ view: 'catalog', subject: '', chapter: '' }); return; }
+      if (chapter) { navigate({ view: 'practice', subject: chapter.dataset.chapterSubject || state.subject, chapter: chapter.dataset.chapterChoice, paperId: '' }, true); return; }
+      if (paper) {
+        const exam = currentExam();
+        const selected = exam && (exam.papers || []).find((item: any) => item.paperId === paper.dataset.paperChoice);
+        navigate({ view: 'practice', paperId: paper.dataset.paperChoice, chapter: '', subject: '', year: selected ? selected.year : state.year }, true);
+      }
     });
-    node('tg-studio-selection').addEventListener('click', (event: any) => {
-      const button = target(event) && target(event).closest('[data-selection-action]'); if (!button) return;
-      if (button.dataset.selectionAction === 'restart') { state.page = 1; state.sessionId = store.randomId(); startSelection(1); }
-      else { show('tg-studio-question-area', false); try { node('tg-studio-catalog').scrollIntoView({ behavior: 'smooth' }); } catch (e) {} }
+    node('tg-studio-catalog').addEventListener('input', (event: any) => {
+      const input = event.target;
+      if (!input || typeof input.matches !== 'function' || !input.matches('[data-studio-search]')) return;
+      state.search = input.value; renderCatalog();
+      const replacement = node('tg-studio-catalog').querySelector('[data-studio-search]');
+      if (replacement) {
+        replacement.focus();
+        if (typeof replacement.setSelectionRange === 'function') replacement.setSelectionRange(state.search.length, state.search.length);
+      }
+    });
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('hashchange', applyRoute);
+      window.addEventListener('popstate', applyRoute);
+    }
+    node('tg-studio-question-header').addEventListener('click', (event: any) => {
+      const button = target(event) && target(event).closest('[data-page-action="change"]'); if (!button) return;
+      navigate({ view: 'catalog', subject: '', chapter: '', paperId: '' });
     });
     node('tg-studio-sessions').addEventListener('click', (event: any) => {
       const button = target(event) && target(event).closest('[data-resume-session]'); if (button) resumeSession(button.dataset.resumeSession);
@@ -670,14 +984,15 @@
     node('tg-studio-page-size').addEventListener('change', (event: any) => {
       state.limit = Math.max(1, Math.min(10, Number(event.target.value) || 10));
       state.settings = store.saveSettings({ theme: state.settings.theme, pageSize: state.limit });
-      if (state.selection) { state.page = 1; state.sessionId = store.randomId(); startSelection(1); }
+      if (state.selection && state.view === 'practice') { state.page = 1; state.index = 0; state.sessionId = store.randomId(); startSelection(1, 0); }
       renderSettings();
     });
     node('tg-studio-pager').addEventListener('click', (event: any) => {
       const button = target(event) && target(event).closest('[data-page-action]'); if (!button || button.disabled) return;
       const action = button.dataset.pageAction;
-      if (action === 'prev') goPage(state.page - 1); else if (action === 'next') goPage(state.page + 1);
-      else if (action === 'batch') submitBatch(); else if (action === 'change') show('tg-studio-question-area', false);
+      if (action === 'prev') goQuestion(-1); else if (action === 'next') goQuestion(1);
+      else if (action === 'retry') loadPage(true, state.index);
+      else if (action === 'batch') submitBatch(); else if (action === 'change') navigate({ view: 'catalog', subject: '', chapter: '', paperId: '' });
     });
     node('tg-studio-list').addEventListener('click', (event: any) => {
       const element = target(event); if (!element) return;
@@ -709,12 +1024,13 @@
       loadCatalog(true); loadProfile(true); loadSessions(true);
       // Slim rows must be normalized again after an offline marking failure
       // recovers; refreshing only the catalog would retain fallback marks.
-      if (state.selection) markingReady.then(() => loadPage(true));
+      if (state.selection) markingReady.then(() => loadPage(true, state.index));
     });
   }
   async function init() {
     if (!initData) { takeover(); lockView(); window.MX.TgStudio.active = true; return; }
     takeover(); applyTheme(); renderCatalogAll(); renderSessions(); renderProfile();
+    wireIntro(); startIntro();
     if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
     const loading = Promise.all([loadCatalog(), loadProfile(), loadSessions()]);
     // Cached catalog cards can render immediately, but must not normalize a
@@ -723,6 +1039,8 @@
     wire();
     await loading;
     renderCatalogAll(); renderSettings(); renderSessions(); renderProfile();
+    state.booted = true;
+    if (state.routePending) { state.routePending = false; startSelection(1, 0); }
     window.MX.TgStudio.active = true;
   }
 
@@ -730,10 +1048,12 @@
   window.MX.TgStudio = {
     active: 'pending',
     _test: { makeSelection, normalizeRow, selectionLabel, formatPaperDate, answerFor,
+      goQuestion, startIntro, dismissIntro, currentQuestion, resumeSession,
       getState: () => state, setCatalog: (exams: any[]) => { state.catalog = exams; } }
   };
   const start = () => { init().catch(() => {
     window.MX.TgStudio.active = false;
+    dismissIntro();
     show('tg-studio-root', false); show('tg-legacy-root', true); show('tg-studio-nav', false); show('tg-bottom-nav', true);
     document.dispatchEvent(new Event('tg-studio-fallback'));
   }); };

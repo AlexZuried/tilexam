@@ -1,56 +1,64 @@
-# Tilexam Telegram Studio and schema-migration checkpoint
+# Tilexam Telegram Studio checkpoint
 
-## State at the implementation checkpoint
+## Current state
 
-- Branch: `arena/83e909bc-tilexam`.
-- Pull request: [#5 — Add Telegram Studio and opt-in normalized catalog](https://github.com/AlexZuried/tilexam/pull/5).
-- Implementation commit pushed: `8740acbda6efda7ee2e1ec0e8e65d9a936e2127a` (`Add gated Telegram schema migration workflow`).
-- Earlier feature commits: `7cda2e3` (`Add Telegram Studio and opt-in normalized catalog`) and `200b8bcbd70eaff2abcdd6632562f54e0c3c9987` (`Keep legacy attempt reads migration-safe`).
-- At `8740acb`, PR #5 was open, unmerged, `MERGEABLE`/`CLEAN`, with all five checks passing. This `checkpoint.md` is a separate documentation commit, so the final PR head can be newer than the implementation hash recorded here.
-- `QUESTION_STORAGE` remains `'legacy'`.
-- No merge, Telegram production deployment, live database migration, Turso import/mutation, normalized-storage cutover, or corpus deletion has occurred. No live backup or staging review is claimed.
+- Branch: `arena/83e909bc-tilexam`; this revision is prepared for PR review against `main`.
+- PRs #5 and #6 are merged; no migration or deployment has been made for this revision.
+- The Exams home → exam catalog → single-question practice revision, regression tests, and evidence-separated Turso audit are implemented on this branch. User review is required before release.
+- `QUESTION_STORAGE` remains `'legacy'`; no normalized import, storage cutover, corpus deletion, or production release occurred.
 
-## Changes made
+## Earlier completed releases
 
-### Telegram Studio and storage safety (earlier commits in PR #5)
+- PR #5 merged at `f47f14747265880d95252c3e1ba66ae609f33ba3`; main CI run `50605908010` passed.
+- Hotfix PR #6 merged at `eb0b4da7495ee69c41e90d42f446465451db933b`; CI run `50610351239` passed.
+- The explicitly authorized disposable-dev schema release is complete: exact additive apply `50657588225`, clean local verification `50657641966`, Telegram deployment `50657698598`, and independent deployed verification `50657817472` all succeeded.
+- Historical diagnostics: initial main dry-run `50610186108` failed before migration calls; fixed dry-runs `50610278794` and `50610778128` succeeded; verify `50655902934` failed because changes were still pending. These do not reverse the later dev release.
 
-- Added public catalog/question-set endpoints, owned resumable sessions, bounded batch grading, idempotent attempt replay, and deterministic ordering.
-- Added the Telegram Studio UI, private account-partitioned caches, stale-response/race protection, settings, and generated marking-scheme data without flattening mixed exam rules.
-- Added opt-in legacy+normalized dual-write/import tooling, read-only audits, and offline parity/schema tests. Normalized storage remains disabled.
-- Added the additive `telegram_sessions` table and nullable `telegram_attempts.marks`/`score` schema. Explicit legacy projections omit unmigrated marking columns; normalized replay includes them only after migration.
+## Studio revision
 
-### Migration and release ordering (`8740acb`)
+Reference: `https://questions.examside.com/` for the chapter-wise, paper-wise, and question-page navigation model. Tilexam branding, content, endpoints, grading, and legacy fallback remain Tilexam's; no ExamSIDE assets or unsupported analytics were copied.
 
-- Added manual-only `.github/workflows/telegram-migrate.yml` with full exact-SHA validation and the protected `telegram-schema-migration` environment. It has no push or pull-request trigger and receives only the CLI token, not Turso/runtime secrets.
-- Added `scripts/ci/migrate-telegram-schema.mjs` using pinned `@tgcloud/cli@0.3.0` structured endpoints:
-  - `dry-run` prints the plan, applies nothing, and exits nonzero for warnings, manual/undocumented/destructive changes, or targets outside the reviewed Studio set.
-  - `apply` requires backup/staging references and an exact ID allowlist. The reviewed set is limited to `telegram_sessions`, its account/updated index when reported separately, and attempt `marks`/`score`; any unrelated additive target also fails.
-  - Apply repeats the preview, sends only the reviewed IDs, requires a clean local postflight, and reads `GET /migrate` for visibility. A pre-push transitional deployed-schema diff is not misreported as clean deployed verification.
-  - `verify` requires the database to match local `schema.js`; `verify-deployed` additionally requires clean `GET /migrate` after the schema code snapshot is pushed.
-- Changed `telegram-deploy.yml` from automatic `main`-push deployment to manual dispatch of `main` only. Merging no longer migrates or deploys Telegram by itself.
-- Migration and deployment share `telegram-serverless-production` concurrency. Deployment repeats local verification before reading runtime secrets/pushing and requires local+deployed verification after push before HTTP smoke tests.
-- Extended real-CLI loopback rehearsals to prove migration → local verification → fetch/push → deployed verification, exact-allowlist/evidence gates, redaction, failure handling, and that `tgcloud push` itself never calls `/migrate`.
-- Added the migration suite to CI/package scripts and updated `README.md`, `docs/telegram.md`, `docs/turso.md`, and `docs/DEPLOYMENT.md` with the ordered operator runbook.
+Modified release files:
 
-## Verification completed
+- `frontend/tg.html` — separate exam/catalog/practice screens, branded skippable/replayable introduction, SVG navigation, and legacy fallback.
+- `frontend/src/tg-studio.ts` — screen routing, inline subject/unit chapters, year-grouped papers, search/filters, deep links, history restoration, exact-position sessions, lazy attempts, cached Previous/Next, finite-set stopping, and retry with stale-response protection.
+- `frontend/src/tg-store.ts` — exact within-set `index` encoding in the existing session `position` value; legacy rows still restore at a page boundary.
+- `frontend/css/telegram.css` — responsive layouts, compact filters, reduced motion, explicit contrast, settled transitions, and no mobile navigation overlay during practice.
+- `backend/telegram/tgcloud/lib/sessions.js` — saves/restores `(page - 1) * limit + index` without a schema change and preserves account isolation.
+- `scripts/ci/test-telegram-studio.mjs` — screen/deep-link/cache/lazy-attempt/exact-resume/race/isolation coverage plus finite-set stopping and failed-boundary retry/recovery.
+- `scripts/ci/test-telegram-catalog-endpoints.mjs` — legacy page-start and exact `page: 3, index: 4` restoration assertions.
+- `docs/turso-usage-audit.md` — checked-in schema, local manifest samples, live-access limitation, query hotspots, and prioritized usage recommendations.
 
-- PR #5 checks at pushed implementation `8740acb`: `telegram-tests` passed in 21s, `turso-offline` in 13s, `bank-integrity` in 12s, `corpus-render` in 32s, and Cloudflare Pages passed.
-- `npm run test:telegram` — passed: 31,432 questions, 25 schemes, 120 paper overrides, 3,007 exceptions; identity/grading, exhaustive marking parity, legacy/normalized endpoints, ownership, sessions, and message handling.
-- `npm run test:turso` — passed: importer loopback/upsert/dry-run/pre-wipe checks, 19 read-only audit statements, aggregates, and schema/query-plan fixtures.
-- Frontend/Studio compiled suites — passed: 80 files totaling 1,868,772 bytes; boot/retry, redaction, marking, cache/account isolation, batch scoring, session identity, and stale-response protection.
-- Migration loopback suite — passed after final hardening: dry-run rejection, exact/reviewed allowlists, evidence gates, unrelated/warning/destructive rejection, additive apply, local postflight, distinct deployed verification, token/evidence redaction, and log-injection handling.
-- Real-CLI deployment rehearsal — passed after final hardening: ordered fake migration, pre/post verification, code+static upload, remote-module/schedule preservation, revision-conflict failure, and no migration request from push itself.
-- Bank/corpus gate — passed: fingerprint `2:113:31342`, 31,342 shard questions, 167,654 text fields, zero KaTeX-error spans, zero `textbackslash`, two known bare-`\frac` leaks with zero new, and 25 MX fallbacks against a >25 failure gate.
-- Mini App build — passed: 80 files, 1,868,772 bytes; question data and backend secrets excluded.
-- JSON and all eight workflow YAML files parsed; both release workflows were checked manual-only with matching concurrency. JavaScript syntax and `git diff --check` passed.
-- The earlier TypeScript 5.6.3 comparison remains 51 baseline errors, 51 current errors, zero new; the full project typecheck is not clean. No TypeScript source changed in the migration commit.
+Ignored review artifacts and the fixture driver are under `artifacts/ui-review/telegram-redesign/`; they are not release inputs or deployed files. The review site is explicitly labeled `LOCAL UI REVIEW · FIXTURE DATA · NOT DEPLOYED`.
 
-## Release blockers and exact next sequence
+## Latest verification
 
-1. Configure required reviewers on the `telegram-schema-migration` environment and confirm the `CLI_ACCESS_TOKEN` secret name. Do not paste credentials into chat or source.
-2. Obtain explicit merge/release approval. PR #5 remains unmerged. Although Telegram deployment is now manual-only, ordinary CI and any externally configured hosting automation can still run on merge.
-3. After the workflow is available on the reviewed ref, dispatch `dry-run` with the full exact commit SHA. Review actual IDs and the schema diff. Obtain a recoverable database backup and staging evidence; a `.tgcloud/remote` source snapshot is not a database backup.
-4. Dispatch `apply` on the same SHA with the exact dry-run IDs and run-specific backup/staging references. Then dispatch `verify` and require a clean local result before any deployment/upload/import workflow.
-5. Only after clean verification, manually dispatch `telegram-deploy.yml` on `main`. Require its post-push `verify-deployed` and smoke test to pass. Other release workflows remain separate intentional actions.
-6. Do not run `backend/telegram/migrations/001_text_account_ids_to_integer.sql` automatically; it is an older destructive/rebuilding manual runbook, not this additive rollout.
-7. Keep normalized storage disabled. A normalized import/cutover requires separate explicit approval, reviewed backup/staging evidence, and verification; this migration workflow does not authorize it.
+All of the following ran against the current working tree:
+
+- `ESBUILD_MODULE=/tmp/tilexam-test-deps/node_modules/esbuild/lib/main.js npm run test:telegram-frontend` — **passed**. Includes the latest Studio suite, ten-row cached navigation, lazy visible-question attempts, exact resume, account isolation, stale responses, finite stopping, and failed-page retry.
+- `npm run test:telegram` — **passed**. Marking table: 31,432 questions, 25 schemes, 120 paper overrides, 3,007 exceptions; frontend/server marking matched. Catalog/importer parity, identity/grading, users, exact-position catalog/session endpoints, and message tests passed. This command supplies the required Node VM-modules flag.
+- `npm run test:turso` — **passed**. Offline importer/audit/schema checks: 19 sanitized SELECT/EXPLAIN rehearsal statements, redaction/no writes, deterministic 48-paper/2,880-question fixture, no network. Local SQLite timings are directional only, not Turso production benchmarks.
+- `ESBUILD_MODULE=/tmp/tilexam-test-deps/node_modules/esbuild/lib/main.js npm run build:telegram` — **passed**: 80 files, 1,913,259 bytes; question data and backend secrets excluded.
+- Fixture generation and Chromium audit — **passed with zero recorded axe violations**, no JavaScript errors, and no horizontal overflow at 320, 390, or 1440px. Light/dark, intro, reduced motion, catalog search, paper groups, Back/Forward, chapter deep links, grading, and cached navigation were exercised. One `getQuestionSet` request remained across Next to question 3 and Previous to question 2. Grading showed `Correct answer`, `Score +4`, and `+10 XP`.
+- `git diff --check` — **passed**.
+- Standalone TypeScript 5.6.3 `/tmp/tilexam-tsc-5.6.3/node_modules/.bin/tsc --noEmit -p tsconfig.json` — **not clean**: 51 existing errors; none in the modified Studio/store files. Output: `/tmp/tilexam-tsc-pages.log`. This must not be reported as a passing project typecheck.
+- Actual `MX.slugify` route audit previously found 332 paper routes and zero collisions. The browser and offline tests are fixtures, not live Telegram/Turso verification.
+
+A direct invocation of `node scripts/ci/test-telegram-catalog-endpoints.mjs` without `--experimental-vm-modules` fails because `vm.SourceTextModule` is unavailable. Its correct standalone invocation is `node --experimental-vm-modules scripts/ci/test-telegram-catalog-endpoints.mjs`, which passed; the full repository test command also passed.
+
+## Turso audit status
+
+The full report is `docs/turso-usage-audit.md`.
+
+- **Checked-in code:** legacy and opt-in normalized table definitions, endpoint read paths, and Telegram Serverless SQLite separation were inspected. `getCatalog` still performs four statements in one pipeline; a pipeline round trip is not a row-read/billing metric. Legacy chapter selection reads broad metadata before slicing, and legacy paper-type filtering can fetch full payloads before in-memory pagination.
+- **Local evidence only:** manifest total 31,342 questions/332 papers (JEE Main 18,006/202; Advanced 3,900/79; NEET 9,436/51). These are not live database counts. The separate 31,432-entry marking artifact must not be confused with the manifest total.
+- **Live measurements:** none obtained. Manual read-only workflow run `50665489348` remained reported as queued with no job/log; cancellation inconsistently said completed while status remained queued. The watcher was stopped and no duplicate dispatched. No live table counts, query plans, row reads, usage totals, or billing savings are claimed.
+- The revised UI retains ten-question sets and their cache instead of issuing `limit=1` on every Next. It does not yet implement lightweight/per-exam catalog loading or prove billed savings.
+
+## Standing release constraints
+
+1. For any future production or data-preserving release, obtain a genuine recoverable backup and separate staging rehearsal, then follow exact-SHA dry-run/review → exact additive apply → clean local verification → deployment → post-push verification/smoke tests. Run and verify the schema step before other workflows.
+2. Reject warnings, manual/undocumented, destructive, unrelated, missing, extra, or stale migration changes. Never use blind `tgcloud migrate --yes`; do not run the older destructive `001_text_account_ids_to_integer.sql` rebuild automatically.
+3. `.tgcloud/remote` source/static snapshots are not database backups, and `tgcloud push` does not apply migrations.
+4. Normalized import, `QUESTION_STORAGE` cutover, and corpus deletion each require separate explicit approval and evidence.
+5. The completed disposable-dev authorization does not approve this frontend redesign or any production release. Review the local UI first; commit/push/deploy only after that separate decision.

@@ -88,14 +88,18 @@
   function cleanSession(session: any): any {
     if (!session || !['chapter', 'paper'].includes(session.mode) || !session.exam) return null;
     const limit = validPageSize(session.limit || session.pageSize);
-    const position = Math.max(0, Math.floor(Number(session.position) || 0));
+    const savedPosition = Math.max(0, Math.floor(Number(session.position) || 0));
+    const page = Math.floor(savedPosition / limit) + 1;
+    const savedIndex = session.index == null ? savedPosition % limit : Math.floor(Number(session.index) || 0);
+    const index = Math.max(0, Math.min(limit - 1, savedIndex));
+    const position = (page - 1) * limit + index;
     return {
       sessionId: String(session.sessionId || session.id || ''), mode: session.mode,
       exam: String(session.exam), subject: String(session.subject || ''),
       chapter: String(session.chapter || ''), paperId: String(session.paperId || ''),
       year: String(session.year || ''), type: String(session.type || ''),
       questionType: String(session.questionType || ''),
-      position, page: Math.floor(position / limit) + 1, limit,
+      position, page, index, limit,
       updatedAt: (() => { const value = Number(session.updatedAt) || 0; return value > 0 && value < 1000000000000 ? value * 1000 : value || Date.now(); })()
     };
   }
