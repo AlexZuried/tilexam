@@ -22,28 +22,35 @@ name: CI
 #
 # No `paths:` filter on purpose: required status checks must run on every
 # pull request, otherwise PRs that don't touch the data hang on "Expected".
+# A merged PR runs CI again against its actual merge_commit_sha. Closed but
+# unmerged PRs are skipped, and direct pushes do not trigger this workflow.
+# Manual dispatch remains available for an intentional ad-hoc main check.
+# Post-merge CI receives no production secrets and never migrates or deploys.
 
 on:
   pull_request:
-  push:
-    branches: [main]
+    types: [opened, synchronize, reopened, closed]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  # cancel superseded runs on PR branches; never on main - each main run
-  # gates the deployed site
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # Cancel superseded PR runs, but let the post-merge run follow the final
+  # pre-merge run instead of cancelling it.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
 
 jobs:
   corpus-render:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'closed' || (github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
@@ -57,10 +64,14 @@ jobs:
         run: node scripts/corpus-test/test.js
 
   bank-integrity:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'closed' || (github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
@@ -68,10 +79,14 @@ jobs:
         run: node scripts/ci/check-bank.mjs
 
   turso-offline:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'closed' || (github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
@@ -79,10 +94,14 @@ jobs:
         run: npm run test:turso
 
   telegram-tests:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'closed' || (github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20

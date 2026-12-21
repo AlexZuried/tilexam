@@ -85,7 +85,9 @@ plain browser shows a lock screen and performs zero endpoint calls.
   out of git with `git update-index --skip-worktree`. First run the manual
   `telegram-migrate.yml` dry-run/exact-apply/local-verify sequence with reviewed
   backup/staging evidence; only then run `npm run tg:push` or manually dispatch
-  `telegram-deploy.yml` on `main`. Merging/pushing does not migrate or deploy.
+  `telegram-deploy.yml` on `main`. CI runs for pull requests and again after a
+  PR is merged, using the actual merge commit; direct pushes do not trigger it.
+  Post-merge CI has no production secrets and does not migrate or deploy.
   Deployment derives the public app URL from `CLI_ACCESS_TOKEN`, rechecks the
   local schema before push and `GET /migrate` afterward, and smoke-tests API
   routing without user credentials. Set the exact printed URL in **BotFather**

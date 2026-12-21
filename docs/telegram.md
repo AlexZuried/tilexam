@@ -193,6 +193,11 @@ the full exact reviewed commit SHA and approval through the protected
 every ref except `main`, and has no automatic push trigger. Merging a pull
 request therefore does **not** deploy Telegram or apply a schema change.
 
+The separate `ci.yml` workflow runs for pull-request activity and again when a
+PR is merged, checking out the actual `merge_commit_sha`. Closed-unmerged PRs
+and direct pushes do not run it; manual dispatch remains available. Post-merge
+CI receives no production secrets and cannot migrate or deploy Telegram.
+
 The required release order is: migration dry-run, exact additive apply, clean
 local verification, then manual deployment and its post-push deployed
 verification. The two workflows share the `telegram-serverless-production`
@@ -265,26 +270,37 @@ the server groups a new table's index: copy the actual dry-run IDs. Anything els
 requires a new review. Legacy attempt projections omit `marks`/`score`, but
 Studio's server-side session routes require `telegram_sessions`.
 
-**Operator sequence:**
+**Manual operator sequence (GitHub web UI):**
 
-1. Dispatch `telegram-migrate.yml` in `dry-run` mode with the full dispatched
-   commit SHA. Review the logged IDs/change metadata and the `schema.js` diff;
-   no apply request is made, and anything outside the reviewed additive set exits
-   nonzero. Obtain a recoverable database backup and staging evidence separately.
-2. Dispatch `apply` on the same SHA with those exact IDs and the backup/staging
-   run references. The runner fails before apply if evidence is absent or the
-   live plan differs. It then checks the local schema again and reads
+1. Merge the PR and copy its full merge-commit SHA. Open **Actions → Telegram
+   Serverless schema migration → Run workflow**. Select `main`, choose `dry-run`,
+   paste that SHA into `reviewed_sha`, and select **Run workflow**. Review the
+   logged IDs/change metadata and the `schema.js` diff; no apply request is made,
+   and anything outside the reviewed additive set exits nonzero. If the plan is
+   empty, skip step 2 and continue to verification.
+2. Obtain a recoverable database backup and staging-verification evidence
+   separately. Run the same workflow again on the same branch and SHA, choose
+   `apply`, and fill `change_ids` with the exact dry-run IDs (comma or newline
+   separated), plus `backup_reference` and `staging_reference`. Approve the
+   protected environment. The runner fails before apply if evidence is absent or
+   the live plan differs. It then checks the local schema again and reads
    `GET /migrate` for visibility. Until `schema.js` is pushed, that GET can show
    the expected transitional diff against the old deployed schema; it is not yet
    a clean deployed verification.
-3. Dispatch `verify` on the same SHA. It must report that the database matches
-   local `schema.js`. Do not dispatch deployment, uploads, imports, or other
-   release workflows until this passes.
-4. Dispatch `telegram-deploy.yml` on `main`. Its pre-push local verification must
-   pass, then its targeted code/static push runs. A following
+3. Run the migration workflow again on the same SHA in `verify` mode. It must
+   report that the database matches local `schema.js`. Do not dispatch deployment,
+   uploads, imports, or other release workflows until this passes.
+4. Confirm `main` still points to the reviewed SHA; if it advanced, repeat steps
+   1–3 on the new SHA. Open **Actions → Telegram Serverless deploy → Run
+   workflow**, select `main`, and select **Run workflow**. Its pre-push local
+   verification must pass, then its targeted code/static push runs. A following
    `verify-deployed` step requires both the local comparison and `GET /migrate`
    to be clean before the HTTP smoke test. The migration workflow also offers
    `verify-deployed` for an independent post-push check.
+5. Copy the exact static URL printed by deployment into **BotFather** as the
+   bot's Mini App/menu-button URL, as described in section 1. Do not paste any
+   CLI token, Turso credential, account secret, or signed initData into the PR,
+   workflow inputs, logs, or chat.
 
 Secret rotation or an intentional redeploy without a new commit likewise uses
 manual dispatch of `main`, but only after schema verification. No step enables
