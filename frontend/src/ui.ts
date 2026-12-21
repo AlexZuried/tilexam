@@ -336,11 +336,13 @@
     // older callers may still omit them. Never crash the whole question card.
     const marks = Array.isArray(q.marks) && q.marks.length === 2 && q.marks.every(Number.isFinite)
       ? q.marks.map(Number) : [1, 0];
+    // Studio already names the exam, subject, and chapter above the card.
+    // Focus mode omits that repeated context without changing legacy callers.
     return '<div class="q-top"><div class="q-tags">' +
       (opts.index != null ? '<span class="q-num">Q' + (opts.index + 1) + (opts.total ? ' <span class="muted">/ ' + opts.total + '</span>' : '') + '</span>' : '') +
-      examBadge(q.exam) +
-      '<span class="badge">' + escapeHTML(q.subject) + '</span>' +
-      '<span class="badge">' + escapeHTML(q.chapterDisplay) + '</span>' +
+      (opts.focusMode ? '' : examBadge(q.exam) +
+        '<span class="badge">' + escapeHTML(q.subject) + '</span>' +
+        '<span class="badge">' + escapeHTML(q.chapterDisplay) + '</span>') +
       '<span class="badge diff-chip diff-' + escapeHTML(q.difficulty) + '">' + escapeHTML(q.difficulty) + '</span>' +
       '<span class="badge">' + escapeHTML(typeLabel(q.type)) + '</span>' +
       (opts.yearBadge && q.year ? '<span class="badge badge--primary">' + escapeHTML(paperShortTitle(q)) + '</span>' : '') +

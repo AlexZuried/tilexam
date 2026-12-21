@@ -196,6 +196,12 @@ function verifySharedQuestionRenderer(outDir) {
   const question = { exam: 'NEET', subject: 'Chemistry', chapterDisplay: 'Structure of Atom', difficulty: 'Moderate', type: 'mcq', text: 'Question', images: [], marks: [4, -1.33] };
   const rendered = MX.UI.questionHeadHTML(question);
   assert.equal(rendered.includes('+4 / -1.33'), true);
+  assert.ok(rendered.includes('NEET') && rendered.includes('Chemistry') && rendered.includes('Structure of Atom'), 'legacy question context regressed');
+  const focused = MX.UI.questionHeadHTML(question, { focusMode: true, yearBadge: true });
+  assert.equal(focused.includes('NEET'), false, 'focus mode repeated the exam badge');
+  assert.equal(focused.includes('Chemistry'), false, 'focus mode repeated the subject badge');
+  assert.equal(focused.includes('Structure of Atom'), false, 'focus mode repeated the chapter badge');
+  assert.ok(focused.includes('Moderate') && focused.includes('+4 / -1.33'), 'focus mode removed useful question metadata');
   const slim = Object.assign({}, question); delete slim.marks;
   assert.doesNotThrow(() => MX.UI.questionHeadHTML(slim), 'missing slim marks crashed the shared renderer');
   assert.equal(MX.UI.questionHeadHTML(slim).includes('+1 / 0'), true);
@@ -226,6 +232,8 @@ try {
   assert.equal(first.elements.get('tg-studio-root').classList.contains('hidden'), false);
   assert.equal(first.state.limit, 10, 'default fetch size is not 10');
   assert.equal(first.state.view, 'exams');
+  assert.equal(first.elements.get('tg-studio-root').dataset.view, 'exams', 'home hero scope was not applied');
+  assert.equal(first.elements.get('tg-studio-title').innerHTML, 'Make every question count.');
   assert.equal(first.elements.get('tg-studio-exams-view').classList.contains('hidden'), false);
   assert.equal(first.elements.get('tg-studio-catalog-view').classList.contains('hidden'), true);
   assert.equal(first.elements.get('tg-studio-practice').classList.contains('hidden'), true);
@@ -246,6 +254,7 @@ try {
 
   const examCards = first.elements.get('tg-studio-exams').innerHTML;
   assert.ok(examCards.includes('tg-exam-card') && examCards.includes('href="#chapters/jee-main"'));
+  assert.ok(examCards.includes('data-exam-card="jee-main"'), 'exam-specific visual accent is missing');
   assert.equal(examCards.includes('href="#papers/jee-main"'), false, 'exam home should open one catalog, not duplicate the old all-in-one actions');
   assert.equal(examCards.includes('weightage'), false, 'unsupported weightage metadata was invented');
 
@@ -254,6 +263,7 @@ try {
   first.elements.get('tg-studio-exams').handlers.click[0](eventFor('[data-studio-exam]', { studioExam: 'JEE Main', studioMode: 'chapter' }));
   assert.equal(first.window.location.hash, '#chapters/jee-main');
   assert.equal(first.state.view, 'catalog');
+  assert.equal(first.elements.get('tg-studio-root').dataset.view, 'catalog', 'catalog hero scope was not updated');
   assert.equal(first.state.selection, null);
   assert.equal(questionCalls(first).length, 0);
   assert.equal(first.elements.get('tg-studio-exams-view').classList.contains('hidden'), true);
@@ -272,6 +282,7 @@ try {
   await settle();
   assert.equal(first.window.location.hash, '#chapters/jee-main/physics/units-and-measurements');
   assert.equal(first.state.view, 'practice');
+  assert.equal(first.elements.get('tg-studio-root').dataset.view, 'practice', 'practice hero scope was not updated');
   assert.equal(first.elements.get('tg-studio-catalog-view').classList.contains('hidden'), true);
   assert.equal(first.elements.get('tg-studio-practice').classList.contains('hidden'), false);
   assert.equal(first.elements.get('tg-studio-nav').classList.contains('hidden'), true, 'mobile navigation covers the single-question workspace');

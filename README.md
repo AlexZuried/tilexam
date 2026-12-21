@@ -92,7 +92,8 @@ plain browser shows a lock screen and performs zero endpoint calls.
   local schema before push and `GET /migrate` afterward, and smoke-tests API
   routing without user credentials. Set the exact printed URL in **BotFather**
   as well as `MINI_APP_URL`; this menu update is required for the existing bot
-  menu. Bot commands: `/start`, `/practice`, `/id`, `/stats` (counts, admin only).
+  menu. Bot commands: `/start`, `/plan` (guided Study Compass), `/practice`, `/help`,
+  `/id`, and `/stats` (counts, admin only).
   Full walkthrough and 405 runbook: `docs/telegram.md`; future member-number/RBAC
   design: `ideas.md`.
 

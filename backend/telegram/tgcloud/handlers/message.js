@@ -1,7 +1,7 @@
 /* Update handler: incoming messages.
-   /start and /practice reply with sectioned Mini App shortcuts; /help lists
-   every bot command and shows the same keyboard; /id tells you your numeric
-   Telegram user id (set it as ADMIN_ID in tgcloud/lib/turso-config.js to become
+   /start and /practice reply with sectioned Mini App shortcuts; /plan opens
+   the guided Study Compass; /help lists every bot command; /id tells you your
+   numeric Telegram user id (set it as ADMIN_ID in tgcloud/lib/turso-config.js to become
    the admin); /stats shows per-exam question counts to the ADMIN ONLY.
    The Mini App creates a profile and saves progress on the first verified visit.
    The bot token is NOT in this code - api.* calls run on Telegram's own
@@ -11,16 +11,17 @@ import { api } from 'sdk';
 import { isAdmin, MINI_APP_URL } from '../lib/turso-config.js';
 import { configured, query } from '../lib/turso.js';
 import {
-  START_TEXT, PRACTICE_TEXT, HELP_TEXT, FALLBACK_TEXT, buildAppKeyboard
+  START_TEXT, PRACTICE_TEXT, HELP_TEXT, FALLBACK_TEXT,
+  buildAppKeyboard, configuredMiniAppUrl
 } from '../lib/message-content.js';
+import { PLAN_EXAM_TEXT, buildPlanExamKeyboard } from '../lib/study-planner.js';
 
 /* Must match the Mini App URL set in BotFather (docs/telegram.md). Endpoint
    calls use the page's own origin, so a Pages/frontend + Telegram/API split is
    intentionally rejected instead of producing HTTP 405 for every endpoint. */
-const CONFIGURED_MINI_APP_URL = /^https:\/\/app\d+\.tgcloud\.ai\/(?:tg\.html)?$/.test(MINI_APP_URL)
-  ? MINI_APP_URL : '';
+const CONFIGURED_MINI_APP_URL = configuredMiniAppUrl(MINI_APP_URL);
 
-async function sendAppMessage(message, text) {
+async function sendAppMessage(message, text, replyMarkup) {
   const chatId = message.chat.id;
   if (!CONFIGURED_MINI_APP_URL) {
     const admin = isAdmin(message.from || {});
@@ -35,7 +36,8 @@ async function sendAppMessage(message, text) {
   await api.sendMessage({
     chat_id: chatId,
     text,
-    reply_markup: buildAppKeyboard(CONFIGURED_MINI_APP_URL)
+    parse_mode: 'HTML',
+    reply_markup: replyMarkup || buildAppKeyboard(CONFIGURED_MINI_APP_URL)
   });
 }
 
@@ -47,6 +49,19 @@ export default async function (message) {
 
   if (lower.startsWith('/start')) {
     await sendAppMessage(message, START_TEXT);
+    return;
+  }
+
+  if (lower.startsWith('/plan')) {
+    if (message.chat.type && message.chat.type !== 'private') {
+      await api.sendMessage({
+        chat_id: chatId,
+        text: '<b>Study Compass</b>\nOpen a private chat with Tilexam to build your guided session.',
+        parse_mode: 'HTML'
+      });
+      return;
+    }
+    await sendAppMessage(message, PLAN_EXAM_TEXT, buildPlanExamKeyboard(CONFIGURED_MINI_APP_URL));
     return;
   }
 
