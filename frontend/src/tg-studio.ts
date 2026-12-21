@@ -217,9 +217,9 @@
   }
   function renderExams() {
     html('tg-studio-exams', state.catalog.length ? state.catalog.map((exam: any) =>
-      '<article class="tg-exam-card"><a class="tg-exam-card-link" href="#' + pathFor({ view: 'catalog', mode: 'chapter', exam: exam.name }) +
+      '<article class="tg-exam-card" data-exam-card="' + escapeHTML(slug(exam.name)) + '"><a class="tg-exam-card-link" href="#' + pathFor({ view: 'catalog', mode: 'chapter', exam: exam.name }) +
       '" data-studio-exam="' + escapeHTML(exam.name) + '" data-studio-mode="chapter"><span class="tg-exam-card-head"><span class="tg-exam-mark">' +
-      escapeHTML(exam.name.slice(0, 1)) + '</span><span class="tg-exam-card-title"><strong>' + escapeHTML(exam.name) + '</strong><small>Previous-year questions & papers</small></span></span>' +
+      escapeHTML(exam.name.slice(0, 1)) + '</span><span class="tg-exam-card-title"><strong>' + escapeHTML(exam.name) + '</strong><small>Previous-year questions and papers</small></span></span>' +
       '<span class="tg-exam-stats"><span><strong>' + Number(exam.questionCount || 0).toLocaleString() + '</strong> questions</span><span><strong>' +
       Number(exam.paperCount || 0) + '</strong> papers</span><span><strong>' + (exam.subjects || []).length + '</strong> sections</span></span>' +
       '<span class="tg-exam-card-action">Explore ' + escapeHTML(exam.name) + ' ' + icon('arrowRight', 17) + '</span></a></article>').join('') :
@@ -463,18 +463,19 @@
   function renderHeader() {
     const exam = currentExam();
     const content: any = {
-      exams: ['YOUR TELEGRAM STUDY SPACE', 'Choose your exam', 'Previous-year practice, one question at a time.'],
+      exams: ['YOUR TILEXAM STUDY SPACE', 'Make every question count.', 'A quieter, more focused way to master previous-year papers.'],
       catalog: ['EXAM CATALOG', exam ? exam.name : 'Exam catalog', 'Sections and chapters stay together—no extra subject step.'],
-      practice: ['FOCUSED PRACTICE', 'Practice', 'One question at a time. Move at your own pace.'],
+      practice: ['FOCUSED PRACTICE', 'Focus session', 'One question at a time. Everything else can wait.'],
       saved: ['YOUR STUDY SPACE', 'Saved progress', 'Resume the exact question where you stopped.'],
       profile: ['YOUR STUDY SPACE', 'Profile & settings', 'Progress, appearance, and playback preferences.']
-    }[state.view] || ['YOUR TELEGRAM STUDY SPACE', 'Choose your exam', 'Previous-year practice, one question at a time.'];
+    }[state.view] || ['YOUR TILEXAM STUDY SPACE', 'Make every question count.', 'A quieter, more focused way to master previous-year papers.'];
     html('tg-studio-heading-eyebrow', escapeHTML(content[0]));
     html('tg-studio-title', escapeHTML(content[1]));
     html('tg-studio-subtitle', escapeHTML(content[2]));
   }
   function syncView() {
     const screens: any = { exams: 'tg-studio-exams-view', catalog: 'tg-studio-catalog-view', practice: 'tg-studio-practice', saved: 'tg-studio-saved', profile: 'tg-studio-profile' };
+    const root = node('tg-studio-root'); if (root) root.dataset.view = state.view;
     Object.keys(screens).forEach(name => show(screens[name], state.view === name));
     // Practice has its own Back control and the header profile chip remains
     // available; remove the duplicate mobile bar so it never covers answers.
@@ -648,8 +649,7 @@
   function cardHTML(q: any): string {
     const attempted = !!q.attempt;
     const yourLabels = q.selected.length ? q.selected : q.integerValue ? [q.integerValue] : [];
-    return '<article class="q-card" data-uid="' + escapeHTML(q.uid) + '">' + questionHeadHTML(q, { yearBadge: true }) +
-      '<div class="tg-question-context">' + escapeHTML(q.paperDate || '') + (q.shift ? ' · ' + escapeHTML(q.shift) : '') + '</div>' +
+    return '<article class="q-card" data-uid="' + escapeHTML(q.uid) + '">' + questionHeadHTML(q, { yearBadge: true, focusMode: true }) +
       '<div class="tg-answer-area">' + answerAreaHTML(q) + '</div>' + resultHTML(q) +
       (q.selfPrompt && !attempted ? '<div class="tg-answer-actions tg-self-verdict"><span class="small muted">Were you right?</span><button class="btn btn--success btn--sm" data-action="self-yes" type="button">I got it right</button><button class="btn btn--danger btn--sm" data-action="self-no" type="button">I got it wrong</button></div>' : '') +
       '<div class="tg-explain' + (q.revealed ? '' : ' hidden') + '"><div class="explain-title">' + icon('info', 17) + ' Solution</div>' + explanationHTML(q, yourLabels) + '</div>' +

@@ -6,7 +6,7 @@
     "build": "esbuild frontend/src/*.ts --outdir=frontend/dist",
     "build:telegram": "node scripts/ci/build-telegram-mini-app.mjs",
     "check": "tsc --noEmit -p tsconfig.json",
-    "test:telegram": "node scripts/turso/build_marking_schemes.mjs --check && node scripts/ci/test-telegram.mjs && node scripts/ci/test-telegram-catalog.mjs && node --experimental-vm-modules scripts/ci/test-telegram-users.mjs && node --experimental-vm-modules scripts/ci/test-telegram-catalog-endpoints.mjs && node --experimental-vm-modules scripts/ci/test-telegram-message.mjs",
+    "test:telegram": "node scripts/turso/build_marking_schemes.mjs --check && node scripts/ci/test-telegram.mjs && node scripts/ci/test-telegram-catalog.mjs && node --experimental-vm-modules scripts/ci/test-telegram-users.mjs && node --experimental-vm-modules scripts/ci/test-telegram-catalog-endpoints.mjs && node --experimental-vm-modules scripts/ci/test-telegram-message.mjs && node --experimental-vm-modules scripts/ci/test-telegram-planner.mjs",
     "test:telegram-frontend": "node scripts/ci/test-telegram-frontend.mjs && node scripts/ci/test-telegram-studio.mjs",
     "test:telegram-deploy": "node scripts/ci/test-telegram-deploy.mjs",
     "test:telegram-migration": "node scripts/ci/test-telegram-migration.mjs",

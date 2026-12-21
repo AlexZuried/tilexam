@@ -1,78 +1,88 @@
-/* Pure bot-message content shared by the Telegram handler and local preview.
- * Bot API 9.4+ supports primary/success/danger inline-button styles. Emoji
- * labels remain useful on older clients; red is reserved for destructive actions. */
+/* Pure bot-message content shared by the Telegram handlers and local preview.
+ * Telegram controls the font. Bot API 9.4+ supplies primary/success/danger
+ * button colors; older clients show the same clear text labels without styling. */
+
+export const PLAN_CALLBACK_PREFIX = 'tilexam:plan:';
+export const PLAN_EXAM_CALLBACK = PLAN_CALLBACK_PREFIX + 'exam';
+
+export function configuredMiniAppUrl(value) {
+  const url = String(value || '');
+  return /^https:\/\/app\d+\.tgcloud\.ai\/(?:tg\.html)?$/.test(url) ? url : '';
+}
 
 export const REMINDER_SECTION = [
-  '⏰ 24-HOUR CHECK-IN',
-  'Please send /start again after 24 hours.',
-  'If Telegram Serverless becomes unresponsive, try /start or another command to reconnect.'
+  '<b>Coming back later?</b>',
+  'If 24 hours have passed, rerun <code>/start</code>.',
+  'If the bot stops responding, send <code>/start</code> or another command to reconnect.'
 ].join('\n');
 
 export const START_TEXT = [
-  '🎉 WELCOME TO TILEXAM',
-  'Your focused JEE & NEET practice space.',
+  '<b>Tilexam</b>',
+  '<i>Previous-year practice, beautifully focused.</i>',
   '',
-  '📚 PRACTICE YOUR WAY',
-  '• JEE Main, JEE Advanced & NEET',
-  '• Chapters inline or papers grouped by year',
+  '<b>Your study space</b>',
+  'JEE Main · JEE Advanced · NEET',
+  '• Inline chapters and year-grouped papers',
   '• One question at a time, with saved progress',
   '',
-  '🏆 YOUR PROGRESS',
-  'Your verified profile, XP and saved position stay ready for your next visit.',
+  '<b>Pick up where you left off</b>',
+  'Your verified profile, XP, answers, and exact question position stay ready for your next visit.',
   '',
   REMINDER_SECTION,
   '',
-  '💬 NEED HELP?',
-  'Send /help for commands or /practice to reopen the app.',
+  '<b>Need a shortcut?</b>',
+  'Send <code>/plan</code> for a guided session, <code>/practice</code> to practice, or <code>/help</code> for commands.',
   '',
-  '👇 Choose a shortcut below'
+  'Choose your next step:'
 ].join('\n');
 
 export const PRACTICE_TEXT = [
-  '🚀 READY TO PRACTICE?',
-  'Open Tilexam and choose your exam, chapter or paper.',
+  '<b>Practice, refined.</b>',
+  '<i>Choose a chapter or paper. One question at a time.</i>',
   '',
-  '📚 CHAPTERS',
-  'Browse subjects and chapters without an extra subject screen.',
+  '<b>Chapters</b>',
+  'Browse sections and chapters without an extra subject screen.',
   '',
-  '📄 PAPERS',
+  '<b>Papers</b>',
   'Open complete papers grouped by year, newest first.',
   '',
   REMINDER_SECTION,
   '',
-  '👇 Pick a destination below'
+  'Choose your next step:'
 ].join('\n');
 
 export const HELP_TEXT = [
-  '💬 TILEXAM COMMANDS',
+  '<b>Tilexam commands</b>',
+  '<i>Everything you need, without the clutter.</i>',
   '',
-  '🚀 /start — welcome and app shortcuts',
-  '📚 /practice — open practice and your progress',
-  '💬 /help — this command guide',
-  '🆔 /id — show your numeric Telegram user id',
-  '📊 /stats — per-exam question counts (admin only)',
+  '<code>/start</code> — Welcome and app shortcuts',
+  '<code>/plan</code> — Build a guided Study Compass session',
+  '<code>/practice</code> — Open practice and your progress',
+  '<code>/help</code> — This command guide',
+  '<code>/id</code> — Show your numeric Telegram user id',
+  '<code>/stats</code> — Per-exam question counts (admin only)',
   '',
-  '🏆 YOUR PROGRESS',
+  '<b>Your progress</b>',
   'Your verified Telegram identity creates your profile automatically and saves progress for your next visit.',
   '',
   REMINDER_SECTION,
   '',
-  '👇 Open a section below'
+  'Open a section below:'
 ].join('\n');
 
 export const FALLBACK_TEXT = [
-  '💬 TILEXAM',
-  'Send /practice to open the question feed, or /help to see all commands.',
+  '<b>Tilexam</b>',
+  'Send <code>/practice</code> to open practice or <code>/help</code> to see every command.',
   '',
   REMINDER_SECTION
 ].join('\n');
 
 const DESTINATIONS = [
-  { text: '🚀 Open Tilexam', route: '', style: 'primary' },
-  { text: '📚 Chapters', route: 'chapters/jee-main', style: 'success' },
-  { text: '📄 Papers', route: 'papers/jee-main', style: 'primary' },
-  { text: '💾 Saved progress', route: 'saved', style: 'success' },
-  { text: '🏆 My profile', route: 'profile', style: 'primary' }
+  { text: 'Open Tilexam', route: '', style: 'primary' },
+  { text: 'Browse chapters', route: 'chapters/jee-main', style: 'success' },
+  { text: 'Practice papers', route: 'papers/jee-main', style: 'primary' },
+  { text: 'Saved progress', route: 'saved', style: 'success' },
+  { text: 'Profile & settings', route: 'profile', style: 'primary' }
 ];
 
 export function miniAppRoute(baseUrl, route = '') {
@@ -89,7 +99,10 @@ export function buildAppKeyboard(baseUrl) {
   });
   return {
     inline_keyboard: [
-      [button(DESTINATIONS[0])],
+      [
+        { text: 'Plan my session', style: 'primary', callback_data: PLAN_EXAM_CALLBACK },
+        button(DESTINATIONS[0])
+      ],
       [button(DESTINATIONS[1]), button(DESTINATIONS[2])],
       [button(DESTINATIONS[3]), button(DESTINATIONS[4])]
     ]

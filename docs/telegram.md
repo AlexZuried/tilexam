@@ -71,30 +71,49 @@ Telegram rejects invalid init data before endpoint code runs; the explicit
    on the Telegram host immediately, and on the legacy Pages alias only after that
    regular site is rebuilt.
 
-### Bot replies, button colors, and recovery wording
+### Bot replies, Study Compass, button colors, and recovery wording
 
 `tgcloud/lib/message-content.js` is the single source for the `/start`, `/practice`,
-`/help`, and other-text replies and for their inline keyboard. The handler imports
-that module; a local preview can bundle the same module rather than duplicating the
-copy. The replies have different sectioned text and five real Mini App destinations:
-home, JEE Main chapters, JEE Main papers, saved progress, and profile. Their routes
-are respectively the origin root, `#chapters/jee-main`, `#papers/jee-main`, `#saved`,
+`/help`, and other-text replies and their shared inline keyboard. Three compact rows
+contain a **Plan my session** callback plus five real Mini App destinations: home,
+JEE Main chapters, JEE Main papers, saved progress, and profile. Their routes are
+respectively the origin root, `#chapters/jee-main`, `#papers/jee-main`, `#saved`,
 and `#profile`.
 
-The keyboard uses native `InlineKeyboardButton.style` values `primary` and `success`,
-introduced in Bot API 9.4, with emoji retained in every label. Supported newer
-clients can render blue/green buttons; older clients may display the same buttons
-without styling. Red/`danger` is reserved for destructive actions and is not used for
-these navigation shortcuts. A browser mockup can only simulate these colors: real
-Telegram client rendering and the deployed Bot API behavior still require an
-end-to-end check. Official references: [Bot API changelog](https://core.telegram.org/bots/api-changelog)
-and [button styles](https://core.telegram.org/api/bots/buttons).
+`/plan` opens the stateless **Study Compass** in `lib/study-planner.js`:
 
-Every sectioned reply also tells the learner to send `/start` again after 24 hours.
-It explains that Telegram Serverless can become unresponsive and suggests `/start`
-or another command as a recovery attempt. This is **manual recovery guidance, not a
-guaranteed backend fix or an automatic reminder**. No 24-hour timer or schedule has
-been added or enabled, and the interval and live Serverless recovery behavior have
+1. Choose JEE Main, JEE Advanced, or NEET.
+2. Choose focused chapter practice or a complete paper.
+3. Open the matching existing Mini App catalog with a green success button.
+
+`handlers/callback_query.js` acknowledges every callback with
+`answerCallbackQuery` before calling `editMessageText`. Callback data is allowlisted,
+limited to Telegram's 64-byte limit, and contains only the current exam/mode choice;
+no planning or personal data is written to the database. Back and change-style
+buttons move through the same message. Unknown or malformed buttons are acknowledged
+without an edit. Group chats receive private-chat instructions, and missing or
+split-host Mini App configuration fails closed without echoing the bad URL.
+
+Button color has a deliberate meaning rather than decorative randomness:
+
+- `primary` (blue): the main planner action and exam/study-style choices.
+- `success` (green): positive actions, including starting the prepared session.
+- `danger` (red): **Clear plan** only, because it discards the current choices.
+- No style: neutral Open, Back, and Change study style actions.
+
+These are native `InlineKeyboardButton.style` values introduced in Bot API 9.4;
+arbitrary hex colors are not supported. Older clients may show the same text labels
+without styling. `icon_custom_emoji_id` is deliberately unused: custom button icons
+require valid custom-emoji IDs and Fragment/Telegram Premium eligibility, which must
+not be assumed. Browser previews only simulate client rendering; deployed behavior
+still needs an end-to-end Telegram check. Official references: [Bot API](https://core.telegram.org/bots/api),
+[button styles and callback flow](https://core.telegram.org/api/bots/buttons), and
+[Serverless handlers](https://core.telegram.org/bots/serverless).
+
+Sectioned replies say **“If 24 hours have passed, rerun `/start`”** and suggest
+`/start` or another command if the bot stops responding. This is **conditional manual
+recovery guidance, not a guaranteed backend fix or an automatic reminder**. No
+24-hour timer or schedule has been added or enabled, and live recovery behavior has
 not been independently verified.
 
 The repository pins `@tgcloud/cli` as a dev dependency. Root npm scripts run
@@ -128,9 +147,11 @@ backend/telegram/
    │  ├─ getSessions.js       # verified user's resumable sets
    │  ├─ saveSession.js       # owned session upsert
    │  └─ getAdminOverview.js  # read-only ADMIN_ID overview
-   ├─ handlers/message.js     # /start /practice /help /id /stats
+   ├─ handlers/message.js     # /start /plan /practice /help /id /stats
+   ├─ handlers/callback_query.js # acknowledged, stateless Study Compass steps
    ├─ lib/
-   │  ├─ message-content.js   # shared sectioned replies + styled app keyboard
+   │  ├─ message-content.js   # shared replies, URL guard, styled app keyboard
+   │  ├─ study-planner.js     # allowlisted Study Compass content + keyboards
    │  ├─ identity.js          # pure HMAC-SHA256, numeric IDs, XP/level rules
    │  ├─ answers.js           # shared normalization and server grading
    │  ├─ attempt-validation.js # single/batch input and replay validation
