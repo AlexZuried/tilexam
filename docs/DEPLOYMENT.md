@@ -97,6 +97,12 @@ review.
 
 ### Telegram Actions automation
 
+`.github/workflows/ci.yml` runs for pull-request activity and again when a PR is
+merged. Post-merge jobs check out `pull_request.merge_commit_sha`, so they test
+the actual `main` result. Closed-unmerged PRs and direct pushes do not run CI;
+manual dispatch remains available. This CI has read-only contents permission,
+receives no production secrets, and never migrates or deploys Telegram.
+
 `.github/workflows/telegram-migrate.yml` and `telegram-deploy.yml` are both
 manual-dispatch only; merging or pushing does not deploy or migrate. Run the
 migration dry-run/apply/local-verify sequence first, then dispatch deployment on
