@@ -64,12 +64,38 @@ Telegram rejects invalid init data before endpoint code runs; the explicit
    contains only the Mini App HTML, compiled browser scripts, CSS, fonts, and
    KaTeX—no question shards, backend modules, or runtime secrets.
 5. **Required BotFather update:** set the bot's Mini App/menu-button URL to the
-   exact printed Telegram URL (normally the origin root). The inline buttons in
-   `handlers/message.js` use the same `MINI_APP_URL`. Until this one-time menu
-   update is made, an old menu can still open the wrong Pages host; `/practice`
-   uses the new handler after deployment. The new diagnostic UI appears on the
-   Telegram host immediately, and on the legacy Pages alias only after that
+   exact printed Telegram URL (normally the origin root). The inline buttons built
+   by `tgcloud/lib/message-content.js` use the same `MINI_APP_URL`. Until this
+   one-time menu update is made, an old menu can still open the wrong Pages host;
+   `/practice` uses the new handler after deployment. The new diagnostic UI appears
+   on the Telegram host immediately, and on the legacy Pages alias only after that
    regular site is rebuilt.
+
+### Bot replies, button colors, and recovery wording
+
+`tgcloud/lib/message-content.js` is the single source for the `/start`, `/practice`,
+`/help`, and other-text replies and for their inline keyboard. The handler imports
+that module; a local preview can bundle the same module rather than duplicating the
+copy. The replies have different sectioned text and five real Mini App destinations:
+home, JEE Main chapters, JEE Main papers, saved progress, and profile. Their routes
+are respectively the origin root, `#chapters/jee-main`, `#papers/jee-main`, `#saved`,
+and `#profile`.
+
+The keyboard uses native `InlineKeyboardButton.style` values `primary` and `success`,
+introduced in Bot API 9.4, with emoji retained in every label. Supported newer
+clients can render blue/green buttons; older clients may display the same buttons
+without styling. Red/`danger` is reserved for destructive actions and is not used for
+these navigation shortcuts. A browser mockup can only simulate these colors: real
+Telegram client rendering and the deployed Bot API behavior still require an
+end-to-end check. Official references: [Bot API changelog](https://core.telegram.org/bots/api-changelog)
+and [button styles](https://core.telegram.org/api/bots/buttons).
+
+Every sectioned reply also tells the learner to send `/start` again after 24 hours.
+It explains that Telegram Serverless can become unresponsive and suggests `/start`
+or another command as a recovery attempt. This is **manual recovery guidance, not a
+guaranteed backend fix or an automatic reminder**. No 24-hour timer or schedule has
+been added or enabled, and the interval and live Serverless recovery behavior have
+not been independently verified.
 
 The repository pins `@tgcloud/cli` as a dev dependency. Root npm scripts run
 the commands from the correct directory: `npm run tg:login`, `tg:status`,
@@ -104,6 +130,7 @@ backend/telegram/
    │  └─ getAdminOverview.js  # read-only ADMIN_ID overview
    ├─ handlers/message.js     # /start /practice /help /id /stats
    ├─ lib/
+   │  ├─ message-content.js   # shared sectioned replies + styled app keyboard
    │  ├─ identity.js          # pure HMAC-SHA256, numeric IDs, XP/level rules
    │  ├─ answers.js           # shared normalization and server grading
    │  ├─ attempt-validation.js # single/batch input and replay validation
@@ -420,6 +447,9 @@ in `ideas.md`.
 - a chapter/paper Studio with deterministic catalog ordering, 1–10 question
   pages, filters, resumable sessions, interactive choice/numeric answers,
   solution reveal, explicit self-assessment, and verified single/batch grading;
+- bot deep links for exam home, chapter/paper catalogs, `#saved`, and `#profile`;
+  account screens can open before the public catalog arrives, and visiting them
+  preserves the current practice set and exact question offset for browser Back;
 - the legacy mobile feed as a fallback if Studio cannot initialize, with exam
   tabs, stable pagination, and the same server-verified attempt boundary;
 - a **My progress** view with Telegram display name/username, automatic account
@@ -494,16 +524,23 @@ The Telegram tests cover HMAC vectors, numeric ID distribution, increasing level
 thresholds, correct-answer-only XP, fail-closed answer grading, profile
 creation/refresh, private field allow-listing, attempt idempotency and snapshot
 restoration, admin pagination, database-fault handling, and bot-entry URLs using
-in-memory SDK doubles. The frontend test builds the minimal bundle, reproduces
-HTTP 405 for profile/metadata/questions, checks report/console redaction, and
+in-memory SDK doubles. Message tests load the real shared module and handler
+together, check four distinct replies, all five same-origin destinations, native
+`primary` / `success` fields with emoji fallbacks, the explicit Telegram Serverless
+24-hour recovery wording, and Telegram's 4096-character limit. The frontend test
+builds the minimal bundle, reproduces HTTP 405 for profile/metadata/questions,
+checks report/console redaction, and
 verifies a mocked successful retry. These suites contact no Telegram, Turso, or
 production data. Catalog/endpoint suites also cover deterministic ordering,
 legacy/normalized read counts, session ownership, slim-payload restoration,
 single/batch idempotency, and exhaustive frontend/server marking parity across
 31,432 questions. The compiled Studio rehearsal covers chapter/paper startup,
-1–10 settings, next-set caching, account-partitioned private caches, batch score
-snapshots, and stale-response protection. A real Telegram client and a reviewed
-staging migration are still required before release; local mocks are not a
+1–10 settings, next-set caching, account-partitioned private caches, saved/profile
+deep links, exact-position return from account screens, batch score snapshots, and
+stale-response protection. The deployment rehearsal also verifies that the shared
+message module is uploaded and that a later targeted push preserves it when
+unchanged. A real Telegram client and a reviewed staging migration are still
+required before release; local mocks are not a
 substitute for that end-to-end check, including real SDK conflict/transaction
 behavior.
 
@@ -517,4 +554,4 @@ behavior.
 | Active-time tracking and cosmetic ranks | Dropped for now at the user's direction |
 | Top-admin member-number requests/approval and audited role delegation | Design only — see `ideas.md` |
 | Officer/sergeant/vice-commander RBAC and secure admin-panel enforcement | Later phase — see `ideas.md` |
-| Reminders, leaderboards, web-account linking | Later phase; no schedules are enabled in `tgcloud.jsonc` |
+| Automatic reminders, leaderboards, web-account linking | Later phase; the 24-hour bot copy is manual recovery guidance only, and no schedules are enabled in `tgcloud.jsonc` |

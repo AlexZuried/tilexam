@@ -421,6 +421,11 @@ try {
   assert.equal(Object.hasOwn(deploy.changed_sources, 'tasks/remote_task'), false);
   assert.equal(mock.state.modules['handlers/remote_only'], 'export default function remoteOnly() {}\n');
   assert.equal(mock.state.modules['tasks/remote_task'], 'export default function remoteTask() {}\n');
+  const sentMessageContent = deploy.changed_sources['lib/message-content'];
+  assert.equal(typeof sentMessageContent, 'string', 'deploy omitted the shared bot-message module');
+  assert.ok(sentMessageContent.includes('export function buildAppKeyboard'));
+  assert.ok(sentMessageContent.includes("style: destination.style"));
+  assert.ok(deploy.changed_sources['handlers/message'].includes("../lib/message-content.js"));
   const sentConfig = deploy.changed_sources['lib/turso-config'];
   assert.equal(typeof sentConfig, 'string');
   for (const name of ['TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN', 'ADMIN_ID', 'ACCOUNT_ID_SECRET']) {
@@ -450,6 +455,7 @@ try {
   assert.ok(combinedDeploy.manifest.includes('handlers/remote_only'), 'combined push pruned a remote-only handler');
   assert.ok(combinedDeploy.manifest.includes('tasks/remote_task'), 'combined push pruned a remote-only task');
   assert.ok(combinedDeploy.changed_sources['handlers/message'].includes('combined code + static rehearsal'));
+  assert.ok(mock.state.modules['lib/message-content'].includes('export function buildAppKeyboard'), 'combined push dropped the unchanged shared message module');
   assert.equal(mock.state.staticPrepares.length, 1, 'static bundle was not prepared exactly once');
   assert.ok(mock.state.staticUploads.length >= 3, 'static blobs were not uploaded');
   assert.ok(mock.state.staticUploads.some(upload => upload.text.includes('offline static v2')));

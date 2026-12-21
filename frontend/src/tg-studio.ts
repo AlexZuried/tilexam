@@ -245,6 +245,7 @@
   }
   function pathFor(selection: any): string {
     if (selection.view === 'exams') return 'exams';
+    if (selection.view === 'saved' || selection.view === 'profile') return selection.view;
     const paper = selection.mode === 'paper';
     const parts = [paper ? 'papers' : 'chapters', slug(selection.exam || state.exam)];
     if (paper) {
@@ -279,6 +280,7 @@
   function readRoute(): any {
     const raw = String(window.location.hash || '').replace(/^#\/?/, '');
     if (!raw || raw === 'exams') return { view: 'exams' };
+    if (raw === 'saved' || raw === 'profile') return { view: raw };
     const split = raw.split('?'), path = split[0].split('/').filter(Boolean);
     const mode = path[0] === 'papers' ? 'paper' : path[0] === 'chapters' ? 'chapter' : '';
     if (!mode || path.length < 2) return null;
@@ -345,18 +347,31 @@
     const hash = String(window.location.hash || '');
     if (hash === state.routeKey) return;
     const raw = hash.replace(/^#\/?/, '');
-    if (!state.catalog.length && raw && raw !== 'exams') return;
+    if (!state.catalog.length && raw && !['exams', 'saved', 'profile'].includes(raw)) return;
     const route = readRoute();
-    clearAttempt();
+    // Account screens are view changes, not new practice selections. Preserve
+    // the loaded set and its exact offset while the learner visits them.
+    if (route && ['saved', 'profile'].includes(route.view)) {
+      Object.assign(state, { view: route.view, routeKey: hash, routePending: false });
+      renderCatalogAll();
+      if (route.view === 'saved') renderSessions();
+      else { renderProfile(); renderSettings(); }
+      return;
+    }
+    const selectionKeys = ['mode', 'exam', 'subject', 'chapter', 'paperId', 'year', 'type', 'questionType'];
+    const resumeCurrent = !!(route && route.view === 'practice' && state.selection && ['saved', 'profile'].includes(state.view) &&
+      selectionKeys.every(key => String(route[key] || '') === String(state.selection[key] || '')));
+    const page = resumeCurrent ? state.page : 1, index = resumeCurrent ? state.index : 0;
+    if (!resumeCurrent) clearAttempt();
     if (!route) {
       Object.assign(state, { view: 'exams', subject: '', chapter: '', paperId: '', year: '', type: '', questionType: '', search: '', routeKey: hash });
       renderCatalogAll(); return;
     }
     Object.assign(state, { subject: '', chapter: '', paperId: '', year: '', type: '', questionType: '', search: '' }, route,
-      { routeKey: hash, page: 1, index: 0 });
+      { routeKey: hash, page, index });
     state.routePending = route.view === 'practice';
     renderCatalogAll();
-    if (state.booted && state.routePending) { state.routePending = false; startSelection(1, 0); }
+    if (state.booted && state.routePending) { state.routePending = false; startSelection(page, index); }
   }
   function clearAttempt() {
     // Invalidate an in-flight response even when the user only changes screens;
@@ -894,7 +909,16 @@
   function setView(view: string) {
     if (view === 'exams') { navigate({ view: 'exams' }); return; }
     if (!['saved', 'profile'].includes(view)) return;
+    // Opening an account screen must not discard the current practice set;
+    // the existing session remains resumable when the learner returns.
     state.view = view;
+    const hash = '#' + view; state.routeKey = hash;
+    if (window.location.hash !== hash) {
+      try {
+        if (window.history && typeof window.history.pushState === 'function') window.history.pushState(null, '', hash);
+        else window.location.hash = hash;
+      } catch (e) { window.location.hash = hash; }
+    }
     renderHeader(); syncView();
     if (view === 'saved') renderSessions();
     if (view === 'profile') { renderProfile(); renderSettings(); }
@@ -1031,6 +1055,9 @@
     if (!initData) { takeover(); lockView(); window.MX.TgStudio.active = true; return; }
     takeover(); applyTheme(); renderCatalogAll(); renderSessions(); renderProfile();
     wireIntro(); startIntro();
+    // Account screens are independent of the public catalog. Apply their
+    // deep links immediately instead of waiting for a catalog response.
+    applyRoute();
     if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
     const loading = Promise.all([loadCatalog(), loadProfile(), loadSessions()]);
     // Cached catalog cards can render immediately, but must not normalize a
